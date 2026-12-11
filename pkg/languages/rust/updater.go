@@ -362,10 +362,9 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 	}
 
 	// Widen each gating direct dependency's Cargo.toml constraint.
-	rootBumped := map[string]bool{}
+	rootFloors := map[string]string{}
 	for _, e := range plan.Edits {
-		log.Infof("Bumping %s (in %s) to allow >= %s", e.Dependency, e.Member, e.MinVersion)
-		if err := applyDirectEdit(ctx, cargoRoot, e, rootBumped); err != nil {
+		if err := applyDirectEdit(ctx, cargoRoot, e, rootFloors); err != nil {
 			return false, err
 		}
 	}
@@ -458,16 +457,21 @@ func landedVersion(ctx context.Context, cargoRoot string, t target, floor string
 }
 
 // applyDirectEdit widens the Cargo.toml constraint on e.Dependency in workspace
-// member e.Member to allow at least e.MinVersion. Registry deps are edited with
+// member e.Member to allow at least e.MinVersion, leaving any declaration whose
+// requirement already admits it untouched. Registry deps are edited with
 // cargo add (lossless); workspace-inherited deps are edited in the root
-// [workspace.dependencies] table once (tracked in rootBumped). A git/path dep or
-// a crate not actually declared by the member cannot be bumped and is an error.
-func applyDirectEdit(ctx context.Context, cargoRoot string, e revdep.DirectEdit, rootBumped map[string]bool) error {
+// [workspace.dependencies] table, which members share: rootFloors records the
+// floor already applied there per crate, so it is checked again only when a later
+// edit asks for a higher one. A git/path dep or a crate not actually declared by
+// the member cannot be bumped and is an error.
+func applyDirectEdit(ctx context.Context, cargoRoot string, e revdep.DirectEdit, rootFloors map[string]string) error {
+	log := clog.FromContext(ctx)
+
 	sections, workspaceRoot, err := manifestSections(ctx, cargoRoot, e.Dependency)
 	if err != nil {
 		return err
 	}
-	caret := caretConstraint(e.MinVersion)
+	req := floorConstraint(e.MinVersion)
 
 	applied := false
 	for _, sec := range sections {
@@ -476,22 +480,35 @@ func applyDirectEdit(ctx context.Context, cargoRoot string, e revdep.DirectEdit,
 		}
 		switch {
 		case sec.inherited:
-			// The constraint lives in the root [workspace.dependencies] table; edit
-			// it once no matter how many members inherit it.
-			if rootBumped[e.Dependency] {
-				applied = true
-				continue
+			applied = true
+			if prev, ok := rootFloors[e.Dependency]; ok && !versionAbove(e.MinVersion, prev) {
+				continue // the root already holds this floor or a higher one
 			}
-			if err := bumpWorkspaceDependency(filepath.Join(workspaceRoot, "Cargo.toml"), e.Dependency, caret); err != nil {
+			rootManifest := filepath.Join(workspaceRoot, "Cargo.toml")
+			current, err := workspaceDependencyRequirement(rootManifest, e.Dependency)
+			if err != nil {
 				return err
 			}
-			rootBumped[e.Dependency] = true
-			applied = true
+			if requirementAllows(current, e.MinVersion) {
+				log.Infof("%s in [workspace.dependencies] already allows >= %s; leaving Cargo.toml unchanged", e.Dependency, e.MinVersion)
+			} else {
+				log.Infof("Bumping %s in [workspace.dependencies] to allow >= %s", e.Dependency, e.MinVersion)
+				if err := bumpWorkspaceDependency(rootManifest, e.Dependency, req); err != nil {
+					return err
+				}
+			}
+			rootFloors[e.Dependency] = e.MinVersion
 		case !sec.registry:
 			return fmt.Errorf("%w: %s in %s is a git/path dependency and cannot be bumped to require %s",
 				ErrNoCompatibleVersion, e.Dependency, e.Member, e.MinVersion)
+		case requirementAllows(sec.req, e.MinVersion):
+			// The requirement already admits the floor (an in-line bump); the
+			// lock moves without touching the manifest.
+			log.Infof("%s (in %s) already allows >= %s; leaving Cargo.toml unchanged", e.Dependency, e.Member, e.MinVersion)
+			applied = true
 		default:
-			if err := cargoAdd(ctx, cargoRoot, sec, e.Dependency, caret); err != nil {
+			log.Infof("Bumping %s (in %s) to allow >= %s", e.Dependency, e.Member, e.MinVersion)
+			if err := cargoAdd(ctx, cargoRoot, sec, e.Dependency, req); err != nil {
 				return err
 			}
 			applied = true
@@ -502,6 +519,21 @@ func applyDirectEdit(ctx context.Context, cargoRoot string, e revdep.DirectEdit,
 			ErrNoCompatibleVersion, e.Dependency, e.Member)
 	}
 	return nil
+}
+
+// versionAbove reports whether version a is strictly higher than b. An
+// unparsable version counts as higher, so the caller re-checks rather than
+// skipping.
+func versionAbove(a, b string) bool {
+	va, err := revdep.ParseVersion(a)
+	if err != nil {
+		return true
+	}
+	vb, err := revdep.ParseVersion(b)
+	if err != nil {
+		return true
+	}
+	return va.Compare(vb) > 0
 }
 
 // pinPrecise pins the target crate to its exact version (t.precise). The preceding
@@ -610,11 +642,11 @@ func landFloor(ctx context.Context, cargoRoot string, t target) error {
 }
 
 // cargoAdd rewrites the version requirement of an existing direct dependency in a
-// member's Cargo.toml via `cargo add name@caret`, targeting the same section the
+// member's Cargo.toml via `cargo add name@req`, targeting the same section the
 // crate is already declared in. cargo edits the manifest through toml_edit, so
 // existing features and formatting are preserved and only the version changes.
-func cargoAdd(ctx context.Context, cargoRoot string, sec manifestSection, name, caret string) error {
-	args := []string{"add", "-q", name + "@" + caret}
+func cargoAdd(ctx context.Context, cargoRoot string, sec manifestSection, name, req string) error {
+	args := []string{"add", "-q", name + "@" + req}
 	if sec.member != "" {
 		args = append(args, "--package", sec.member)
 	}
@@ -632,7 +664,7 @@ func cargoAdd(ctx context.Context, cargoRoot string, sec manifestSection, name, 
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("cargo add %s@%s: %w", name, caret, err)
+		return fmt.Errorf("cargo add %s@%s: %w", name, req, err)
 	}
 	return nil
 }

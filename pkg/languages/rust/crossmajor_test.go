@@ -11,39 +11,53 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/chainguard-dev/clog"
+	"github.com/chainguard-dev/omnibump/pkg/languages/rust/revdep"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/mod/semver"
 )
 
-// Test_caretConstraint checks the reduction of a concrete version to the Cargo
-// caret token written into a manifest constraint: major.minor for 0.x, major for
-// >=1, with pre-release/build metadata stripped.
-func Test_caretConstraint(t *testing.T) {
+// Test_floorConstraint checks the caret requirement written into a manifest for a
+// concrete minimum version: its lowest allowed version must be exactly that
+// minimum, with trailing ".0" components dropped only where cargo reads the
+// shorter form identically.
+func Test_floorConstraint(t *testing.T) {
 	tests := []struct {
 		version string
 		want    string
 	}{
-		{version: "0.3.4", want: "0.3"},
-		{version: "0.2.0", want: "0.2"},
-		{version: "0.2", want: "0.2"},
-		{version: "2.5.1", want: "2"},
+		// A non-zero patch is kept: truncating 2.8.4 to "2" makes `cargo add`
+		// validate features against 2.0.0 (AUTO-2275).
+		{version: "2.8.4", want: "2.8.4"},
+		{version: "0.3.4", want: "0.3.4"},
+		{version: "2.5.1", want: "2.5.1"},
+		// Zero components that do not change the meaning are dropped.
+		{version: "2.8.0", want: "2.8"},
+		{version: "2.0.0", want: "2"},
 		{version: "1.0.0", want: "1"},
+		{version: "0.9.0", want: "0.9"},
+		{version: "0.2", want: "0.2"},
+		{version: "2.0", want: "2"},
 		{version: "1", want: "1"},
+		// ^0.0.x is an exact match; ^0.0 is not, so the patch stays.
+		{version: "0.0.3", want: "0.0.3"},
+		{version: "0.0.0", want: "0.0.0"},
 		// Pre-release versions keep their full form so the written constraint opts
-		// into the pre-release line (a truncated "0.3"/"0.10" would never match).
+		// into the pre-release line.
 		{version: "0.3.4-beta.1", want: "0.3.4-beta.1"},
 		{version: "0.10.0-rc.18", want: "0.10.0-rc.18"},
 		{version: "1.0.0-alpha.2", want: "1.0.0-alpha.2"},
-		// Build metadata (no pre-release) is still stripped and truncated.
-		{version: "2.5.1+build7", want: "2"},
+		// Build metadata is stripped.
+		{version: "2.5.1+build7", want: "2.5.1"},
+		{version: "2.0.0+build7", want: "2"},
 		{version: "0.3.4-beta.1+build7", want: "0.3.4-beta.1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.version, func(t *testing.T) {
-			require.Equal(t, tt.want, caretConstraint(tt.version))
+			require.Equal(t, tt.want, floorConstraint(tt.version))
 		})
 	}
 }
@@ -78,8 +92,8 @@ winapi = "0.3"
 		got, err := decodeManifestSections(manifest, "demo", "rand")
 		require.NoError(t, err)
 		require.ElementsMatch(t, []manifestSection{
-			{member: "demo", kind: "", target: "", inherited: false, registry: true},
-			{member: "demo", kind: "dev", target: "", inherited: false, registry: true},
+			{member: "demo", kind: "", target: "", inherited: false, registry: true, req: "0.8"},
+			{member: "demo", kind: "dev", target: "", inherited: false, registry: true, req: "0.8"},
 		}, got)
 	})
 
@@ -104,13 +118,13 @@ winapi = "0.3"
 	t.Run("target-conditional dependency", func(t *testing.T) {
 		got, err := decodeManifestSections(manifest, "demo", "winapi")
 		require.NoError(t, err)
-		require.Equal(t, []manifestSection{{member: "demo", kind: "", target: "cfg(windows)", registry: true}}, got)
+		require.Equal(t, []manifestSection{{member: "demo", kind: "", target: "cfg(windows)", registry: true, req: "0.3"}}, got)
 	})
 
 	t.Run("build dependency", func(t *testing.T) {
 		got, err := decodeManifestSections(manifest, "demo", "cc")
 		require.NoError(t, err)
-		require.Equal(t, []manifestSection{{member: "demo", kind: "build", registry: true}}, got)
+		require.Equal(t, []manifestSection{{member: "demo", kind: "build", registry: true, req: "1.0"}}, got)
 	})
 
 	t.Run("crate not declared", func(t *testing.T) {
@@ -118,6 +132,52 @@ winapi = "0.3"
 		require.NoError(t, err)
 		require.Empty(t, got)
 	})
+}
+
+// Test_requirementAllows checks the no-op detection used to skip manifest edits:
+// a requirement that already admits the floor is left alone, while an exact pin,
+// a lower line, or an unreadable requirement is rewritten.
+func Test_requirementAllows(t *testing.T) {
+	tests := []struct {
+		req, version string
+		want         bool
+	}{
+		{req: "0.9", version: "0.9.3", want: true},
+		{req: "2", version: "2.8.4", want: true},
+		{req: "^2.8.3", version: "2.8.4", want: true},
+		{req: ">=1.2, <2", version: "1.9.0", want: true},
+		{req: "=2.8.3", version: "2.8.4", want: false},
+		{req: "~0.4.18", version: "0.5.0", want: false},
+		{req: "0.8", version: "0.9.0", want: false},
+		{req: "2.9", version: "2.8.4", want: false},
+		{req: "", version: "1.0.0", want: false},
+		{req: "not a requirement", version: "1.0.0", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.req+"_"+tt.version, func(t *testing.T) {
+			require.Equal(t, tt.want, requirementAllows(tt.req, tt.version))
+		})
+	}
+}
+
+// Test_workspaceDependencyRequirement reads the requirement of an inherited
+// dependency from the root [workspace.dependencies] table, in both forms.
+func Test_workspaceDependencyRequirement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Cargo.toml")
+	require.NoError(t, os.WriteFile(path, []byte(`[workspace]
+members = ["member"]
+
+[workspace.dependencies]
+rand = "0.9"
+memchr = { version = "=2.8.3", default-features = false }
+local = { path = "local" }
+`), 0o644))
+
+	for name, want := range map[string]string{"rand": "0.9", "memchr": "=2.8.3", "local": "", "absent": ""} {
+		got, err := workspaceDependencyRequirement(path, name)
+		require.NoError(t, err)
+		require.Equal(t, want, got, name)
+	}
 }
 
 // Test_bumpWorkspaceDependency verifies the scoped, section-anchored root-table
@@ -169,6 +229,34 @@ rand = "0.8"
 		require.NoError(t, err)
 		require.Contains(t, string(got), `serde = { version = "2", features = ["derive"] }`)
 		require.Contains(t, string(got), `rand = "0.8"`) // unrelated entries untouched
+	})
+
+	t.Run("table form", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "Cargo.toml")
+		const tableManifest = `[workspace]
+members = ["member"]
+
+[workspace.dependencies.memchr]
+version = "=2.8.3" # pinned
+default-features = false
+features = ["std"]
+
+[ workspace.dependencies."regex" ]
+version = "1.0"
+
+[dependencies.memchr]
+version = "2.0"
+`
+		require.NoError(t, os.WriteFile(path, []byte(tableManifest), 0o644))
+
+		require.NoError(t, bumpWorkspaceDependency(path, "memchr", "2.8.4"))
+		require.NoError(t, bumpWorkspaceDependency(path, "regex", "1.12"))
+
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		want := strings.Replace(tableManifest, `version = "=2.8.3" # pinned`, `version = "2.8.4" # pinned`, 1)
+		want = strings.Replace(want, `version = "1.0"`, `version = "1.12"`, 1)
+		require.Equal(t, want, string(got), "only the [workspace.dependencies.*] versions change")
 	})
 
 	t.Run("missing crate errors", func(t *testing.T) {
@@ -498,6 +586,9 @@ rand = "0.9"
 // by Test_FamilyRefresh.) Needs network access.
 func Test_FloorAdvancesToLatestInLine(t *testing.T) {
 	cargoRoot := scaffoldRand09Crate(t)
+	manifestPath := filepath.Join(cargoRoot, "Cargo.toml")
+	origManifest, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
 
 	base, err := GetCurrentPackages(context.Background(), cargoRoot)
 	require.NoError(t, err)
@@ -514,9 +605,112 @@ func Test_FloorAdvancesToLatestInLine(t *testing.T) {
 	require.True(t, satisfiesFloor([]string{gotRand}, "0.9.3"), "rand must satisfy the floor, got %s", gotRand)
 	require.Positive(t, semver.Compare("v"+gotRand, "v0.9.0"), "rand must advance past the baseline, got %s", gotRand)
 
-	manifest, err := os.ReadFile(filepath.Join(cargoRoot, "Cargo.toml"))
+	manifest, err := os.ReadFile(manifestPath)
 	require.NoError(t, err)
-	require.Contains(t, string(manifest), `rand = "0.9"`, "an in-line bump must not edit the manifest constraint")
+	require.Equal(t, string(origManifest), string(manifest), "an in-line bump must not edit the manifest constraint")
+}
+
+// Test_FloorAdvancesInheritedInLine is the workspace-inherited form of
+// Test_FloorAdvancesToLatestInLine: the root [workspace.dependencies] requirement
+// "0.9" already admits the 0.9.3 floor, so neither the root nor the member
+// manifest may change while the lock advances. Needs network access.
+func Test_FloorAdvancesInheritedInLine(t *testing.T) {
+	cargoRoot := t.TempDir()
+	rootPath := filepath.Join(cargoRoot, "Cargo.toml")
+	memberPath := filepath.Join(cargoRoot, "member", "Cargo.toml")
+	writeFile(t, rootPath, `[workspace]
+members = ["member"]
+resolver = "2"
+
+[workspace.dependencies]
+rand = "0.9"
+`)
+	writeFile(t, memberPath, `[package]
+name = "member"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rand = { workspace = true }
+`)
+	writeFile(t, filepath.Join(cargoRoot, "member", "src", "lib.rs"), "")
+	generateLockfile(t, cargoRoot)
+	for _, c := range []string{"rand", "rand_chacha", "rand_core"} {
+		require.NoError(t, runCargoUpdate(context.Background(), cargoRoot, []string{c}, "--precise", "0.9.0"))
+	}
+	origRoot, err := os.ReadFile(rootPath)
+	require.NoError(t, err)
+	origMember, err := os.ReadFile(memberPath)
+	require.NoError(t, err)
+
+	base, err := GetCurrentPackages(context.Background(), cargoRoot)
+	require.NoError(t, err)
+	require.Equal(t, "0.9.0", lockedVersion(base, "rand"))
+
+	packages := map[string]*Package{"rand": {Name: "rand", Version: "0.9.3", Index: 0}}
+	require.NoError(t, DoUpdate(context.Background(), packages, base, &UpdateConfig{CargoRoot: cargoRoot}))
+
+	updated, err := GetCurrentPackages(context.Background(), cargoRoot)
+	require.NoError(t, err)
+	gotRand := lockedVersion(updated, "rand")
+	require.True(t, cargoCompatible("0.9", gotRand), "rand must stay in the 0.9 line, got %s", gotRand)
+	require.True(t, satisfiesFloor([]string{gotRand}, "0.9.3"), "rand must satisfy the floor, got %s", gotRand)
+
+	gotRoot, err := os.ReadFile(rootPath)
+	require.NoError(t, err)
+	require.Equal(t, string(origRoot), string(gotRoot), "the root requirement already admits the floor")
+	gotMember, err := os.ReadFile(memberPath)
+	require.NoError(t, err)
+	require.Equal(t, string(origMember), string(gotMember))
+}
+
+// Test_applyDirectEdit_inheritedFloors checks the shared root requirement across
+// several edits for the same inherited crate: a floor it already admits leaves it
+// untouched, a later higher floor is re-checked and widens it, and a lower floor
+// after that never narrows it. Runs `cargo metadata --no-deps` only, so it needs
+// no network access.
+func Test_applyDirectEdit_inheritedFloors(t *testing.T) {
+	cargoRoot := t.TempDir()
+	rootPath := filepath.Join(cargoRoot, "Cargo.toml")
+	const rootManifest = `[workspace]
+members = ["a", "b"]
+resolver = "2"
+
+[workspace.dependencies]
+rand = "0.9"
+`
+	writeFile(t, rootPath, rootManifest)
+	for _, m := range []string{"a", "b"} {
+		writeFile(t, filepath.Join(cargoRoot, m, "Cargo.toml"), `[package]
+name = "`+m+`"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rand = { workspace = true }
+`)
+		writeFile(t, filepath.Join(cargoRoot, m, "src", "lib.rs"), "")
+	}
+
+	ctx := context.Background()
+	floors := map[string]string{}
+	readRoot := func() string {
+		got, err := os.ReadFile(rootPath)
+		require.NoError(t, err)
+		return string(got)
+	}
+
+	// "0.9" admits 0.9.3: nothing is written.
+	require.NoError(t, applyDirectEdit(ctx, cargoRoot, revdep.DirectEdit{Member: "a", Dependency: "rand", MinVersion: "0.9.3"}, floors))
+	require.Equal(t, rootManifest, readRoot())
+
+	// A higher floor from another member must be re-checked, not skipped.
+	require.NoError(t, applyDirectEdit(ctx, cargoRoot, revdep.DirectEdit{Member: "b", Dependency: "rand", MinVersion: "0.10.1"}, floors))
+	require.Contains(t, readRoot(), `rand = "0.10.1"`)
+
+	// A lower floor afterwards must not narrow the requirement again.
+	require.NoError(t, applyDirectEdit(ctx, cargoRoot, revdep.DirectEdit{Member: "a", Dependency: "rand", MinVersion: "0.9.5"}, floors))
+	require.Contains(t, readRoot(), `rand = "0.10.1"`)
 }
 
 // Test_FamilyRefresh is an end-to-end check that bumping a family member advances its
@@ -593,7 +787,7 @@ quinn-proto = "0.11"
 // direct dependency bumped across a SemVer boundary into a pre-release-only line
 // must have its Cargo.toml constraint rewritten to the full pre-release version, not
 // a truncated caret line. rsa's 0.10 line is pre-release only (0.10.0-rc.*, no stable
-// 0.10.0), so caretConstraint must keep "0.10.0-rc.18" — a truncated "0.10" would be
+// 0.10.0), so floorConstraint must keep "0.10.0-rc.18" — a truncated "0.10" would be
 // read as ^0.10 and never match a pre-release, so `cargo add` would fail to resolve.
 // The build check is stubbed (the fixture has no source); this verifies the manifest
 // edit and lock resolution. Needs network/registry access.

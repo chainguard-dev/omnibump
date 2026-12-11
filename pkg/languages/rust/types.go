@@ -71,4 +71,5 @@ type manifestSection struct {
 	target    string // cfg/target string for a [target.'...'.dependencies] entry; "" otherwise
 	inherited bool   // the member declares `dep.workspace = true`; the constraint lives in the root [workspace.dependencies]
 	registry  bool   // a registry (crates.io) dependency; false for git/path deps, which cannot be bumped by version
+	req       string // the version requirement as written (e.g. "=2.8.3"); "" for inherited, git and path deps
 }
