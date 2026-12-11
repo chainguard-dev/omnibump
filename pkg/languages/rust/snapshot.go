@@ -55,7 +55,7 @@ func snapshotProject(ctx context.Context, cargoRoot string) *projectSnapshot {
 		if err != nil {
 			continue
 		}
-		data, err := os.ReadFile(p) // #nosec G304 - paths are this project's own manifests, as reported by cargo
+		data, err := os.ReadFile(p) // #nosec G304 G703 - paths are this project's own manifests, as reported by cargo
 		if err != nil {
 			continue
 		}
@@ -71,10 +71,10 @@ func (s *projectSnapshot) restore(ctx context.Context) error {
 	log := clog.FromContext(ctx)
 	var errs []error
 	for p, want := range s.files {
-		if got, err := os.ReadFile(p); err == nil && string(got) == string(want) { // #nosec G304 - see snapshotProject
+		if got, err := os.ReadFile(p); err == nil && string(got) == string(want) { // #nosec G304 G703 - see snapshotProject
 			continue
 		}
-		if err := os.WriteFile(p, want, s.modes[p]); err != nil {
+		if err := os.WriteFile(p, want, s.modes[p]); err != nil { // #nosec G306 G703 - restores a file snapshotProject read, with its original mode
 			errs = append(errs, err)
 			continue
 		}

@@ -303,7 +303,7 @@ func manifestSections(ctx context.Context, cargoRoot, name string) (sections []m
 		return nil, "", err
 	}
 	for _, m := range members {
-		data, readErr := os.ReadFile(filepath.Clean(m.manifestPath))
+		data, readErr := os.ReadFile(filepath.Clean(m.manifestPath)) // #nosec G304 G703 - a workspace member manifest path reported by cargo metadata, not user input
 		if readErr != nil {
 			return nil, "", fmt.Errorf("reading %s: %w", m.manifestPath, readErr)
 		}

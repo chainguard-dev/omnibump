@@ -378,7 +378,40 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 
 	// Land the minimal versions: pin each boundary crate precisely; cargo resolves
 	// the transitive graph to satisfy the widened constraints.
-	for _, b := range plan.Boundaries {
+	boundaryBroke, err := pinBoundaries(ctx, cargoRoot, t, plan.Boundaries)
+	if err != nil {
+		return false, err
+	}
+	broke = broke || boundaryBroke
+
+	// Land the target deliberately. This runs only for the versioned forms; a bare
+	// name is landed by the boundary pins above and keeps its existing behavior. The
+	// =precise form is pinned to its exact version; the @version form is advanced to
+	// the latest version in its SemVer line (floor semantics).
+	if t.hasVersion {
+		if t.isPrecise {
+			if err := pinPrecise(ctx, cargoRoot, t); err != nil {
+				return false, err
+			}
+		} else if err := landFloor(ctx, cargoRoot, t); err != nil {
+			return false, err
+		}
+	}
+
+	// Report the version actually landed, which for a floor (@version) request may
+	// be newer than the requested floor (e.g. 0.9.5 for a request of >= 0.9.3). The
+	// project build is verified once by the caller after all packages are landed.
+	log.Infof("%s upgraded to %s", t.name, landedVersion(ctx, cargoRoot, t, floor))
+	return broke, nil
+}
+
+// pinBoundaries pins each boundary crate of a plan precisely to its minimum
+// version, raising any prerequisite that the boundary's new version needs first.
+// It returns whether any prerequisite upgrade was SemVer-breaking.
+func pinBoundaries(ctx context.Context, cargoRoot string, t target, boundaries []revdep.Boundary) (bool, error) {
+	log := clog.FromContext(ctx)
+	broke := false
+	for _, b := range boundaries {
 		// Re-read the lock: the manifest edits and prior boundary pins may have moved
 		// the crate (or already landed the target), so decide against the current
 		// state. GetCurrentPackages is a Cargo.lock parse (no cargo subprocess).
@@ -403,25 +436,6 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 			return false, fmt.Errorf("pinning %s to %s: %w", spec, b.To, err)
 		}
 	}
-
-	// Land the target deliberately. This runs only for the versioned forms; a bare
-	// name is landed by the boundary pins above and keeps its existing behavior. The
-	// =precise form is pinned to its exact version; the @version form is advanced to
-	// the latest version in its SemVer line (floor semantics).
-	if t.hasVersion {
-		if t.isPrecise {
-			if err := pinPrecise(ctx, cargoRoot, t); err != nil {
-				return false, err
-			}
-		} else if err := landFloor(ctx, cargoRoot, t); err != nil {
-			return false, err
-		}
-	}
-
-	// Report the version actually landed, which for a floor (@version) request may
-	// be newer than the requested floor (e.g. 0.9.5 for a request of >= 0.9.3). The
-	// project build is verified once by the caller after all packages are landed.
-	log.Infof("%s upgraded to %s", t.name, landedVersion(ctx, cargoRoot, t, floor))
 	return broke, nil
 }
 
