@@ -363,10 +363,13 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 
 	// Widen each gating direct dependency's Cargo.toml constraint.
 	rootFloors := map[string]string{}
+	targetExact := false // the target's own requirement is an exact pin
 	for _, e := range plan.Edits {
-		if err := applyDirectEdit(ctx, cargoRoot, e, rootFloors); err != nil {
+		exact, err := applyDirectEdit(ctx, cargoRoot, e, rootFloors)
+		if err != nil {
 			return false, err
 		}
+		targetExact = targetExact || (exact && e.Dependency == t.name)
 	}
 
 	// Land the minimal versions: pin each boundary crate precisely; cargo resolves
@@ -377,18 +380,9 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 	}
 	broke = broke || boundaryBroke
 
-	// Land the target deliberately. This runs only for the versioned forms; a bare
-	// name is landed by the boundary pins above and keeps its existing behavior. The
-	// =precise form is pinned to its exact version; the @version form is advanced to
-	// the latest version in its SemVer line (floor semantics).
-	if t.hasVersion {
-		if t.isPrecise {
-			if err := pinPrecise(ctx, cargoRoot, t); err != nil {
-				return false, err
-			}
-		} else if err := landFloor(ctx, cargoRoot, t); err != nil {
-			return false, err
-		}
+	// Land the target deliberately (see landTarget).
+	if err := landTarget(ctx, cargoRoot, t, targetExact); err != nil {
+		return false, err
 	}
 
 	// Report the version actually landed, which for a floor (@version) request may
@@ -396,6 +390,26 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 	// project build is verified once by the caller after all packages are landed.
 	log.Infof("%s upgraded to %s", t.name, landedVersion(ctx, cargoRoot, t, floor))
 	return broke, nil
+}
+
+// landTarget lands a versioned target after its plan is applied. A bare name is
+// landed by the boundary pins and needs nothing here. The =precise form is pinned
+// to its exact version; the @version form is advanced to the latest version in its
+// SemVer line (floor semantics), unless the manifest pins it exactly (targetExact):
+// that pin names the requested version, which cargo has already locked, and an
+// advance could not move past it.
+func landTarget(ctx context.Context, cargoRoot string, t target, targetExact bool) error {
+	switch {
+	case !t.hasVersion:
+		return nil
+	case t.isPrecise:
+		return pinPrecise(ctx, cargoRoot, t)
+	case targetExact:
+		clog.FromContext(ctx).Infof("%s is pinned exactly in Cargo.toml; keeping the requested %s", t.name, t.version)
+		return nil
+	default:
+		return landFloor(ctx, cargoRoot, t)
+	}
 }
 
 // pinBoundaries pins each boundary crate of a plan precisely to its minimum
@@ -464,14 +478,17 @@ func landedVersion(ctx context.Context, cargoRoot string, t target, floor string
 // floor already applied there per crate, so it is checked again only when a later
 // edit asks for a higher one. A git/path dep or a crate not actually declared by
 // the member cannot be bumped and is an error.
-func applyDirectEdit(ctx context.Context, cargoRoot string, e revdep.DirectEdit, rootFloors map[string]string) error {
+//
+// Each rewritten requirement keeps its style (see newRequirement): an exact "=X"
+// pin becomes "=e.MinVersion", anything else the floor caret requirement. It
+// reports whether any declaration it covered is an exact pin.
+func applyDirectEdit(ctx context.Context, cargoRoot string, e revdep.DirectEdit, rootFloors map[string]string) (exact bool, err error) {
 	log := clog.FromContext(ctx)
 
 	sections, workspaceRoot, err := manifestSections(ctx, cargoRoot, e.Dependency)
 	if err != nil {
-		return err
+		return false, err
 	}
-	req := floorConstraint(e.MinVersion)
 
 	applied := false
 	for _, sec := range sections {
@@ -481,44 +498,47 @@ func applyDirectEdit(ctx context.Context, cargoRoot string, e revdep.DirectEdit,
 		switch {
 		case sec.inherited:
 			applied = true
-			if prev, ok := rootFloors[e.Dependency]; ok && !versionAbove(e.MinVersion, prev) {
-				continue // the root already holds this floor or a higher one
-			}
 			rootManifest := filepath.Join(workspaceRoot, "Cargo.toml")
 			current, err := workspaceDependencyRequirement(rootManifest, e.Dependency)
 			if err != nil {
-				return err
+				return false, err
+			}
+			exact = exact || isExactPin(current)
+			if prev, ok := rootFloors[e.Dependency]; ok && !versionAbove(e.MinVersion, prev) {
+				continue // the root already holds this floor or a higher one
 			}
 			if requirementAllows(current, e.MinVersion) {
 				log.Infof("%s in [workspace.dependencies] already allows >= %s; leaving Cargo.toml unchanged", e.Dependency, e.MinVersion)
 			} else {
 				log.Infof("Bumping %s in [workspace.dependencies] to allow >= %s", e.Dependency, e.MinVersion)
-				if err := bumpWorkspaceDependency(rootManifest, e.Dependency, req); err != nil {
-					return err
+				if err := bumpWorkspaceDependency(rootManifest, e.Dependency, newRequirement(current, e.MinVersion)); err != nil {
+					return false, err
 				}
 			}
 			rootFloors[e.Dependency] = e.MinVersion
 		case !sec.registry:
-			return fmt.Errorf("%w: %s in %s is a git/path dependency and cannot be bumped to require %s",
+			return false, fmt.Errorf("%w: %s in %s is a git/path dependency and cannot be bumped to require %s",
 				ErrNoCompatibleVersion, e.Dependency, e.Member, e.MinVersion)
 		case requirementAllows(sec.req, e.MinVersion):
 			// The requirement already admits the floor (an in-line bump); the
 			// lock moves without touching the manifest.
 			log.Infof("%s (in %s) already allows >= %s; leaving Cargo.toml unchanged", e.Dependency, e.Member, e.MinVersion)
+			exact = exact || isExactPin(sec.req)
 			applied = true
 		default:
 			log.Infof("Bumping %s (in %s) to allow >= %s", e.Dependency, e.Member, e.MinVersion)
-			if err := cargoAdd(ctx, cargoRoot, sec, e.Dependency, req); err != nil {
-				return err
+			exact = exact || isExactPin(sec.req)
+			if err := cargoAdd(ctx, cargoRoot, sec, e.Dependency, newRequirement(sec.req, e.MinVersion)); err != nil {
+				return false, err
 			}
 			applied = true
 		}
 	}
 	if !applied {
-		return fmt.Errorf("%w: %s is not declared by workspace member %s; cannot satisfy the upgrade",
+		return false, fmt.Errorf("%w: %s is not declared by workspace member %s; cannot satisfy the upgrade",
 			ErrNoCompatibleVersion, e.Dependency, e.Member)
 	}
-	return nil
+	return exact, nil
 }
 
 // versionAbove reports whether version a is strictly higher than b. An
@@ -642,7 +662,7 @@ func landFloor(ctx context.Context, cargoRoot string, t target) error {
 }
 
 // cargoAdd rewrites the version requirement of an existing direct dependency in a
-// member's Cargo.toml via `cargo add name@req`, targeting the same section the
+// member's Cargo.toml via `cargo add name@req` (a caret floor or an exact "=X" pin), targeting the same section the
 // crate is already declared in. cargo edits the manifest through toml_edit, so
 // existing features and formatting are preserved and only the version changes.
 func cargoAdd(ctx context.Context, cargoRoot string, sec manifestSection, name, req string) error {
