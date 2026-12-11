@@ -316,6 +316,42 @@ func Test_ExactPinnedPrerequisite(t *testing.T) {
 	}
 }
 
+// Test_ExactPinWithLaterFeature is an end-to-end check of AUTO-2275 / omnibump#267:
+// widening an exact pin whose declaration enables a feature the crate's X.0.0
+// release lacked (memchr's "std" arrived after 2.0.0). Writing the truncated caret
+// "2" made `cargo add` validate features against 2.0.0 and fail; the widened
+// requirement must start at the requested version and keep the declaration's
+// features. Needs network access.
+func Test_ExactPinWithLaterFeature(t *testing.T) {
+	root := t.TempDir()
+	manifestPath := filepath.Join(root, "Cargo.toml")
+	writeFile(t, manifestPath, `[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+memchr = { version = "=2.8.3", default-features = false, features = ["std"] }
+`)
+	writeFile(t, filepath.Join(root, "src", "lib.rs"), "")
+	generateLockfile(t, root)
+
+	base, err := GetCurrentPackages(context.Background(), root)
+	require.NoError(t, err)
+	require.Equal(t, "2.8.3", lockedVersion(base, "memchr"))
+
+	packages := map[string]*Package{"memchr": {Name: "memchr", Version: "2.8.4", Index: 0}}
+	require.NoError(t, DoUpdate(context.Background(), packages, base, &UpdateConfig{CargoRoot: root}))
+
+	updated, err := GetCurrentPackages(context.Background(), root)
+	require.NoError(t, err)
+	require.Equal(t, "2.8.4", lockedVersion(updated, "memchr"))
+
+	manifest, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	require.Contains(t, string(manifest), `memchr = { version = "2.8.4", default-features = false, features = ["std"] }`)
+}
+
 // Test_FailedUpdateRestoresProject checks that when a later package in the run
 // fails, the edits an earlier package already made (a rewritten Cargo.toml
 // constraint and a moved lock) are rolled back. Needs network access.

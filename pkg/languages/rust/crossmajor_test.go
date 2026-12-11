@@ -18,32 +18,44 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-// Test_caretConstraint checks the reduction of a concrete version to the Cargo
-// caret token written into a manifest constraint: major.minor for 0.x, major for
-// >=1, with pre-release/build metadata stripped.
-func Test_caretConstraint(t *testing.T) {
+// Test_floorConstraint checks the caret requirement written into a manifest for a
+// concrete minimum version: its lowest allowed version must be exactly that
+// minimum, with trailing ".0" components dropped only where cargo reads the
+// shorter form identically.
+func Test_floorConstraint(t *testing.T) {
 	tests := []struct {
 		version string
 		want    string
 	}{
-		{version: "0.3.4", want: "0.3"},
-		{version: "0.2.0", want: "0.2"},
-		{version: "0.2", want: "0.2"},
-		{version: "2.5.1", want: "2"},
+		// A non-zero patch is kept: truncating 2.8.4 to "2" makes `cargo add`
+		// validate features against 2.0.0 (AUTO-2275).
+		{version: "2.8.4", want: "2.8.4"},
+		{version: "0.3.4", want: "0.3.4"},
+		{version: "2.5.1", want: "2.5.1"},
+		// Zero components that do not change the meaning are dropped.
+		{version: "2.8.0", want: "2.8"},
+		{version: "2.0.0", want: "2"},
 		{version: "1.0.0", want: "1"},
+		{version: "0.9.0", want: "0.9"},
+		{version: "0.2", want: "0.2"},
+		{version: "2.0", want: "2"},
 		{version: "1", want: "1"},
+		// ^0.0.x is an exact match; ^0.0 is not, so the patch stays.
+		{version: "0.0.3", want: "0.0.3"},
+		{version: "0.0.0", want: "0.0.0"},
 		// Pre-release versions keep their full form so the written constraint opts
-		// into the pre-release line (a truncated "0.3"/"0.10" would never match).
+		// into the pre-release line.
 		{version: "0.3.4-beta.1", want: "0.3.4-beta.1"},
 		{version: "0.10.0-rc.18", want: "0.10.0-rc.18"},
 		{version: "1.0.0-alpha.2", want: "1.0.0-alpha.2"},
-		// Build metadata (no pre-release) is still stripped and truncated.
-		{version: "2.5.1+build7", want: "2"},
+		// Build metadata is stripped.
+		{version: "2.5.1+build7", want: "2.5.1"},
+		{version: "2.0.0+build7", want: "2"},
 		{version: "0.3.4-beta.1+build7", want: "0.3.4-beta.1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.version, func(t *testing.T) {
-			require.Equal(t, tt.want, caretConstraint(tt.version))
+			require.Equal(t, tt.want, floorConstraint(tt.version))
 		})
 	}
 }
@@ -78,8 +90,8 @@ winapi = "0.3"
 		got, err := decodeManifestSections(manifest, "demo", "rand")
 		require.NoError(t, err)
 		require.ElementsMatch(t, []manifestSection{
-			{member: "demo", kind: "", target: "", inherited: false, registry: true},
-			{member: "demo", kind: "dev", target: "", inherited: false, registry: true},
+			{member: "demo", kind: "", target: "", inherited: false, registry: true, req: "0.8"},
+			{member: "demo", kind: "dev", target: "", inherited: false, registry: true, req: "0.8"},
 		}, got)
 	})
 
@@ -104,13 +116,13 @@ winapi = "0.3"
 	t.Run("target-conditional dependency", func(t *testing.T) {
 		got, err := decodeManifestSections(manifest, "demo", "winapi")
 		require.NoError(t, err)
-		require.Equal(t, []manifestSection{{member: "demo", kind: "", target: "cfg(windows)", registry: true}}, got)
+		require.Equal(t, []manifestSection{{member: "demo", kind: "", target: "cfg(windows)", registry: true, req: "0.3"}}, got)
 	})
 
 	t.Run("build dependency", func(t *testing.T) {
 		got, err := decodeManifestSections(manifest, "demo", "cc")
 		require.NoError(t, err)
-		require.Equal(t, []manifestSection{{member: "demo", kind: "build", registry: true}}, got)
+		require.Equal(t, []manifestSection{{member: "demo", kind: "build", registry: true, req: "1.0"}}, got)
 	})
 
 	t.Run("crate not declared", func(t *testing.T) {
@@ -118,6 +130,52 @@ winapi = "0.3"
 		require.NoError(t, err)
 		require.Empty(t, got)
 	})
+}
+
+// Test_requirementAllows checks the no-op detection used to skip manifest edits:
+// a requirement that already admits the floor is left alone, while an exact pin,
+// a lower line, or an unreadable requirement is rewritten.
+func Test_requirementAllows(t *testing.T) {
+	tests := []struct {
+		req, version string
+		want         bool
+	}{
+		{req: "0.9", version: "0.9.3", want: true},
+		{req: "2", version: "2.8.4", want: true},
+		{req: "^2.8.3", version: "2.8.4", want: true},
+		{req: ">=1.2, <2", version: "1.9.0", want: true},
+		{req: "=2.8.3", version: "2.8.4", want: false},
+		{req: "~0.4.18", version: "0.5.0", want: false},
+		{req: "0.8", version: "0.9.0", want: false},
+		{req: "2.9", version: "2.8.4", want: false},
+		{req: "", version: "1.0.0", want: false},
+		{req: "not a requirement", version: "1.0.0", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.req+"_"+tt.version, func(t *testing.T) {
+			require.Equal(t, tt.want, requirementAllows(tt.req, tt.version))
+		})
+	}
+}
+
+// Test_workspaceDependencyRequirement reads the requirement of an inherited
+// dependency from the root [workspace.dependencies] table, in both forms.
+func Test_workspaceDependencyRequirement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Cargo.toml")
+	require.NoError(t, os.WriteFile(path, []byte(`[workspace]
+members = ["member"]
+
+[workspace.dependencies]
+rand = "0.9"
+memchr = { version = "=2.8.3", default-features = false }
+local = { path = "local" }
+`), 0o644))
+
+	for name, want := range map[string]string{"rand": "0.9", "memchr": "=2.8.3", "local": "", "absent": ""} {
+		got, err := workspaceDependencyRequirement(path, name)
+		require.NoError(t, err)
+		require.Equal(t, want, got, name)
+	}
 }
 
 // Test_bumpWorkspaceDependency verifies the scoped, section-anchored root-table

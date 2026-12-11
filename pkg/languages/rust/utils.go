@@ -24,6 +24,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/chainguard-dev/clog"
+	"github.com/chainguard-dev/omnibump/pkg/languages/rust/revdep"
 	"golang.org/x/mod/semver"
 )
 
@@ -343,13 +344,17 @@ func decodeManifestSections(data []byte, member, name string) ([]manifestSection
 			return
 		}
 		inherited, registry := classifyDepValue(val)
-		sections = append(sections, manifestSection{
+		sec := manifestSection{
 			member:    member,
 			kind:      kind,
 			target:    target,
 			inherited: inherited,
 			registry:  registry,
-		})
+		}
+		if registry {
+			sec.req = depRequirement(val)
+		}
+		sections = append(sections, sec)
 	}
 
 	collect(tables.Dependencies, "", "")
@@ -388,6 +393,58 @@ func classifyDepValue(v interface{}) (inherited, registry bool) {
 	default:
 		return false, false
 	}
+}
+
+// depRequirement returns the version requirement of a Cargo.toml dependency
+// value: the bare string form ("1.0") or the inline table's `version` key. ""
+// when there is none.
+func depRequirement(v interface{}) string {
+	switch val := v.(type) {
+	case string:
+		return val
+	case map[string]interface{}:
+		if req, ok := val["version"].(string); ok {
+			return req
+		}
+	}
+	return ""
+}
+
+// workspaceDependencyRequirement returns the version requirement of `name` in the
+// [workspace.dependencies] table of the root Cargo.toml at path, or "" when the
+// crate is absent or declares no version.
+func workspaceDependencyRequirement(path, name string) (string, error) {
+	data, err := os.ReadFile(filepath.Clean(path)) // #nosec G304 - the workspace root manifest reported by cargo metadata, not user input
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", path, err)
+	}
+	var root struct {
+		Workspace struct {
+			Dependencies map[string]interface{} `toml:"dependencies"`
+		} `toml:"workspace"`
+	}
+	if err := toml.Unmarshal(data, &root); err != nil {
+		return "", fmt.Errorf("parsing %s: %w", path, err)
+	}
+	return depRequirement(root.Workspace.Dependencies[name]), nil
+}
+
+// requirementAllows reports whether the manifest requirement req already admits
+// version, so widening it would change nothing. An empty or unparsable
+// requirement is treated as not admitting it, so the caller rewrites it.
+func requirementAllows(req, version string) bool {
+	if req == "" {
+		return false
+	}
+	r, err := revdep.ParseRequirement(req)
+	if err != nil {
+		return false
+	}
+	v, err := revdep.ParseVersion(version)
+	if err != nil {
+		return false
+	}
+	return r.Matches(v)
 }
 
 // workspaceDepVersionRe matches the version value inside an inline-table
@@ -507,19 +564,23 @@ func cargoCompatible(req, have string) bool {
 	return true
 }
 
-// caretConstraint reduces a concrete version to the Cargo caret token to write
-// into a Cargo.toml constraint: "major.minor" for 0.x releases (0.3.4 -> "0.3")
-// and "major" for >=1 releases (2.5.1 -> "2"). This mirrors cargoCompatible's
-// line rules and matches idiomatic hand-written manifests, so the manifest holds
-// the compatible line while Cargo.lock holds the exact pin. Build metadata is
-// stripped; a version too short to reduce is returned unchanged.
+// floorConstraint turns a concrete minimum version into the Cargo caret requirement
+// to write into a Cargo.toml constraint: one whose lowest allowed version is exactly
+// that minimum. Trailing ".0" components are dropped only where cargo reads the
+// shorter form identically, keeping manifests idiomatic: "0.9.0" -> "0.9",
+// "2.0.0" -> "2", "2.8.0" -> "2.8", while "2.8.4" and "0.3.4" stay whole.
 //
-// A pre-release version is NOT truncated: cargo only matches a pre-release when the
-// requirement names the same major.minor.patch with a pre-release tag, so a
-// truncated "0.10" would never match "0.10.0-rc.18". The full version is returned
-// instead (a bare "0.10.0-rc.18" is read by cargo as "^0.10.0-rc.18", which matches
-// and opts into the pre-release line).
-func caretConstraint(version string) string {
+// The floor must not be truncated to the bare caret line ("2" for 2.8.4): `cargo
+// add name@req` validates the declaration's enabled features against the lowest
+// version req allows, so "2" checks them against 2.0.0 and fails for any feature
+// added later (memchr's "std", AUTO-2275). A truncated requirement also lets the
+// lock fall below the version the bump needs.
+//
+// "0.0.x" keeps its patch (^0.0.3 means =0.0.3, ^0.0 does not). Build metadata is
+// stripped. A pre-release version is kept whole: cargo only matches a pre-release
+// when the requirement names the same major.minor.patch with a pre-release tag (a
+// bare "0.10.0-rc.18" is read as "^0.10.0-rc.18", which opts into that line).
+func floorConstraint(version string) string {
 	v := version
 	if i := strings.IndexByte(v, '+'); i >= 0 {
 		v = v[:i] // build metadata is not significant to matching
@@ -528,16 +589,17 @@ func caretConstraint(version string) string {
 		return v // pre-release: keep the full version so the constraint opts in
 	}
 	parts := strings.Split(v, ".")
-	if len(parts) == 0 || parts[0] == "" {
+	if parts[0] == "" {
 		return version
 	}
-	if parts[0] == "0" {
-		if len(parts) >= 2 {
-			return parts[0] + "." + parts[1]
-		}
-		return version
+	// Drop a zero patch unless major.minor is 0.0, then a zero minor for >=1.
+	if len(parts) == 3 && parts[2] == "0" && (parts[0] != "0" || parts[1] != "0") {
+		parts = parts[:2]
 	}
-	return parts[0]
+	if len(parts) == 2 && parts[1] == "0" && parts[0] != "0" {
+		parts = parts[:1]
+	}
+	return strings.Join(parts, ".")
 }
 
 // satisfiesFloor reports whether any present version is >= floor, i.e. the crate

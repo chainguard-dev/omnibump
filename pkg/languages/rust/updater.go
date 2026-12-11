@@ -458,7 +458,8 @@ func landedVersion(ctx context.Context, cargoRoot string, t target, floor string
 }
 
 // applyDirectEdit widens the Cargo.toml constraint on e.Dependency in workspace
-// member e.Member to allow at least e.MinVersion. Registry deps are edited with
+// member e.Member to allow at least e.MinVersion, leaving any declaration whose
+// requirement already admits it untouched. Registry deps are edited with
 // cargo add (lossless); workspace-inherited deps are edited in the root
 // [workspace.dependencies] table once (tracked in rootBumped). A git/path dep or
 // a crate not actually declared by the member cannot be bumped and is an error.
@@ -467,7 +468,7 @@ func applyDirectEdit(ctx context.Context, cargoRoot string, e revdep.DirectEdit,
 	if err != nil {
 		return err
 	}
-	caret := caretConstraint(e.MinVersion)
+	caret := floorConstraint(e.MinVersion)
 
 	applied := false
 	for _, sec := range sections {
@@ -482,14 +483,25 @@ func applyDirectEdit(ctx context.Context, cargoRoot string, e revdep.DirectEdit,
 				applied = true
 				continue
 			}
-			if err := bumpWorkspaceDependency(filepath.Join(workspaceRoot, "Cargo.toml"), e.Dependency, caret); err != nil {
+			rootManifest := filepath.Join(workspaceRoot, "Cargo.toml")
+			req, err := workspaceDependencyRequirement(rootManifest, e.Dependency)
+			if err != nil {
 				return err
+			}
+			if !requirementAllows(req, e.MinVersion) {
+				if err := bumpWorkspaceDependency(rootManifest, e.Dependency, caret); err != nil {
+					return err
+				}
 			}
 			rootBumped[e.Dependency] = true
 			applied = true
 		case !sec.registry:
 			return fmt.Errorf("%w: %s in %s is a git/path dependency and cannot be bumped to require %s",
 				ErrNoCompatibleVersion, e.Dependency, e.Member, e.MinVersion)
+		case requirementAllows(sec.req, e.MinVersion):
+			// The requirement already admits the floor (an in-line bump); the
+			// lock moves without touching the manifest.
+			applied = true
 		default:
 			if err := cargoAdd(ctx, cargoRoot, sec, e.Dependency, caret); err != nil {
 				return err
