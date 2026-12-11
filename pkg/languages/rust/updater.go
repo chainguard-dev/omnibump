@@ -24,8 +24,27 @@ var checkBuild = CargoCheck
 
 // DoUpdate performs the actual update of Rust package dependencies.
 // Ported from cargobump/pkg/update.go.
+//
+// If an update step fails, Cargo.lock and the workspace manifests are restored to
+// their state before the run, so a failed bump leaves no partial edits behind. The
+// one exception is ErrUpgradeBrokeBuild: every upgrade landed and only the final
+// `cargo check` failed, and those edits are deliberately left on disk for the
+// caller to inspect or discard.
 func DoUpdate(ctx context.Context, packages map[string]*Package, cargoPackages []CargoPackage, cfg *UpdateConfig) error {
+	snap := snapshotProject(ctx, cfg.CargoRoot)
+	err := doUpdate(ctx, packages, cargoPackages, cfg)
+	if err != nil && !errors.Is(err, ErrUpgradeBrokeBuild) {
+		clog.FromContext(ctx).Warnf("Update failed; restoring Cargo.lock and the workspace manifests")
+		if rerr := snap.restore(ctx); rerr != nil {
+			return errors.Join(err, fmt.Errorf("restoring the project after the failed update: %w", rerr))
+		}
+	}
+	return err
+}
+
+func doUpdate(ctx context.Context, packages map[string]*Package, cargoPackages []CargoPackage, cfg *UpdateConfig) error {
 	log := clog.FromContext(ctx)
+	ctx = withIndexClient(ctx)
 
 	// Run 'cargo update' prior to upgrading any dependency
 	if cfg.Update {
@@ -239,6 +258,10 @@ func boundaryPinSpec(b revdep.Boundary, present []string) (spec string, skip boo
 func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg string) (bool, error) {
 	log := clog.FromContext(ctx)
 	t := parseTarget(arg)
+	// Mark the target as in progress for every nested prerequisite pass, so a
+	// boundary whose new version requires the target is never sent back to raise
+	// it (which would recurse without end).
+	ctx = withVisiting(ctx, t.name)
 
 	present, err := presentVersions(ctx, cargoRoot, t.name)
 	if err != nil {
@@ -268,18 +291,35 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 		floor = latest
 	}
 
-	// A SemVer-breaking upgrade moves the target onto a new caret line: no currently
-	// locked version shares the floor's line, so a Cargo.toml constraint must be
-	// rewritten and APIs can change. An in-line bump is SemVer-compatible and cannot
-	// break the build, so it needs no cargo check.
-	broke := inLineVersion(floor, present) == ""
-
 	// Cheap skip: the crate already satisfies the floor within the target's SemVer
 	// line. A precise pin must still run so the exact version is landed.
 	if !t.isPrecise && floorSatisfiedInLine(t, present, floor) {
 		log.Infof("%s already satisfies >= %s; skipping", t.name, floor)
 		return false, nil
 	}
+
+	// A SemVer-breaking upgrade moves the target onto a new caret line: no version
+	// locked at the start shares the floor's line, so a Cargo.toml constraint is
+	// rewritten and APIs can change. An in-line bump is SemVer-compatible and cannot
+	// break the build, so it needs no cargo check. This is judged against the lock
+	// before the run, so it still holds if a prerequisite pass moved the target.
+	crossLine := inLineVersion(floor, present) == ""
+
+	// Fetch the target's tree and land its prerequisites (see prepareTarget).
+	prep, err := prepareTarget(ctx, cargoRoot, t, floor, present)
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case prep.pinnedDirectly:
+		// A direct lockfile pin edits no manifest constraint, so it is not
+		// SemVer-breaking on its own.
+		return prep.broke, nil
+	case prep.done:
+		return crossLine || prep.broke, nil
+	}
+	present = prep.present
+	broke := crossLine || prep.broke
 
 	// Compute the minimal reverse-dependency upgrade plan.
 	members, _, err := workspaceLayout(ctx, cargoRoot)
@@ -290,34 +330,13 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 	for _, m := range members {
 		memberSet[m.name] = true
 	}
-
-	// Scope the inverted-tree query so cargo emits a single tree even when the
-	// crate is locked at multiple versions (see invertedTreeSpec).
-	treeSpec, err := invertedTreeSpec(t.name, t, present)
-	if err != nil {
-		return false, err
-	}
-
-	// Fetch the inverted tree up front. An empty tree (ErrCrateNotActivated) means
-	// the crate is locked but not activated in this query's view — there are no
-	// dependents to widen, so the reverse-dependency engine cannot run. Fall back to
-	// a direct lockfile pin instead of aborting the whole bump. A direct pin edits no
-	// manifest constraint, so it is not SemVer-breaking.
-	treeText, err := cargoTreeInverted(ctx, cargoRoot, treeSpec)
-	if errors.Is(err, ErrCrateNotActivated) {
-		pinLockedDependency(ctx, cargoRoot, t, floor, present)
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
+	treeText := prep.treeText
 
 	plan, err := revdep.Calculate(ctx, t.name, floor, revdep.Options{
 		Tree: func(context.Context, string) (string, error) {
 			return treeText, nil
 		},
-		IndexURL:         cratesIndexBaseURL + "/",
-		HTTP:             indexHTTPClient,
+		Index:            indexClientFrom(ctx),
 		WorkspaceMembers: memberSet,
 	})
 	if err != nil {
@@ -332,10 +351,14 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 		// (The versioned forms fall through to the land path below, even on an empty
 		// plan, so an @version floor is advanced to the latest in its line.)
 		log.Infof("%s: constraints already permit >= %s; refreshing the lock", t.name, floor)
+		treeSpec, err := invertedTreeSpec(t.name, t, present)
+		if err != nil {
+			return false, err
+		}
 		if err := runCargoUpdate(ctx, cargoRoot, []string{treeSpec}, "--precise", floor); err != nil {
 			return false, err
 		}
-		return false, nil
+		return prep.broke, nil
 	}
 
 	// Widen each gating direct dependency's Cargo.toml constraint.
@@ -349,24 +372,11 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 
 	// Land the minimal versions: pin each boundary crate precisely; cargo resolves
 	// the transitive graph to satisfy the widened constraints.
-	for _, b := range plan.Boundaries {
-		// Re-read the lock: the manifest edits and prior boundary pins may have moved
-		// the crate (or already landed the target), so decide against the current
-		// state. GetCurrentPackages is a Cargo.lock parse (no cargo subprocess).
-		locked, err := GetCurrentPackages(ctx, cargoRoot)
-		if err != nil {
-			return false, err
-		}
-		spec, skip := boundaryPinSpec(b, lockedVersionsOf(locked, b.Crate))
-		if skip {
-			log.Infof("%s is already at %s; nothing to pin", b.Crate, b.To)
-			continue
-		}
-		log.Infof("Pinning %s to %s", spec, b.To)
-		if err := runCargoUpdate(ctx, cargoRoot, []string{spec}, "--precise", b.To); err != nil {
-			return false, fmt.Errorf("pinning %s to %s: %w", spec, b.To, err)
-		}
+	boundaryBroke, err := pinBoundaries(ctx, cargoRoot, t, plan.Boundaries)
+	if err != nil {
+		return false, err
 	}
+	broke = broke || boundaryBroke
 
 	// Land the target deliberately. This runs only for the versioned forms; a bare
 	// name is landed by the boundary pins above and keeps its existing behavior. The
@@ -386,6 +396,40 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 	// be newer than the requested floor (e.g. 0.9.5 for a request of >= 0.9.3). The
 	// project build is verified once by the caller after all packages are landed.
 	log.Infof("%s upgraded to %s", t.name, landedVersion(ctx, cargoRoot, t, floor))
+	return broke, nil
+}
+
+// pinBoundaries pins each boundary crate of a plan precisely to its minimum
+// version, raising any prerequisite that the boundary's new version needs first.
+// It returns whether any prerequisite upgrade was SemVer-breaking.
+func pinBoundaries(ctx context.Context, cargoRoot string, t target, boundaries []revdep.Boundary) (bool, error) {
+	log := clog.FromContext(ctx)
+	broke := false
+	for _, b := range boundaries {
+		// Re-read the lock: the manifest edits and prior boundary pins may have moved
+		// the crate (or already landed the target), so decide against the current
+		// state. GetCurrentPackages is a Cargo.lock parse (no cargo subprocess).
+		locked, err := GetCurrentPackages(ctx, cargoRoot)
+		if err != nil {
+			return false, err
+		}
+		// A boundary moving to a new version can carry new requirements of its own
+		// that a manifest pin holds back; raise those first.
+		locked, bBroke, err := landBoundaryPrerequisites(ctx, cargoRoot, t, b, locked)
+		if err != nil {
+			return false, err
+		}
+		broke = broke || bBroke
+		spec, skip := boundaryPinSpec(b, lockedVersionsOf(locked, b.Crate))
+		if skip {
+			log.Infof("%s is already at %s; nothing to pin", b.Crate, b.To)
+			continue
+		}
+		log.Infof("Pinning %s to %s", spec, b.To)
+		if err := runCargoUpdate(ctx, cargoRoot, []string{spec}, "--precise", b.To); err != nil {
+			return false, fmt.Errorf("pinning %s to %s: %w", spec, b.To, err)
+		}
+	}
 	return broke, nil
 }
 
