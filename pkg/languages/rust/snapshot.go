@@ -24,7 +24,7 @@ type projectSnapshot struct {
 
 // snapshotProject records the files an update can edit, so a failed update can
 // put them back. It is best-effort: a file that cannot be read is left out (and
-// so is never restored), and a workspace whose layout cannot be read falls back
+// so is never restored, with a warning saying so), and a workspace whose layout cannot be read falls back
 // to the root manifest and lock.
 func snapshotProject(ctx context.Context, cargoRoot string) *projectSnapshot {
 	log := clog.FromContext(ctx)
@@ -52,11 +52,16 @@ func snapshotProject(ctx context.Context, cargoRoot string) *projectSnapshot {
 			continue
 		}
 		info, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // nothing to restore; a workspace may have no root manifest of its own
+		}
 		if err != nil {
+			log.Warnf("could not snapshot %s (%v); it will not be restored if the update fails", p, err)
 			continue
 		}
 		data, err := os.ReadFile(p) // #nosec G304 G703 - paths are this project's own manifests, as reported by cargo
 		if err != nil {
+			log.Warnf("could not snapshot %s (%v); it will not be restored if the update fails", p, err)
 			continue
 		}
 		snap.files[p] = data

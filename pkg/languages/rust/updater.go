@@ -44,6 +44,7 @@ func DoUpdate(ctx context.Context, packages map[string]*Package, cargoPackages [
 
 func doUpdate(ctx context.Context, packages map[string]*Package, cargoPackages []CargoPackage, cfg *UpdateConfig) error {
 	log := clog.FromContext(ctx)
+	ctx = withIndexClient(ctx)
 
 	// Run 'cargo update' prior to upgrading any dependency
 	if cfg.Update {
@@ -257,6 +258,10 @@ func boundaryPinSpec(b revdep.Boundary, present []string) (spec string, skip boo
 func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg string) (bool, error) {
 	log := clog.FromContext(ctx)
 	t := parseTarget(arg)
+	// Mark the target as in progress for every nested prerequisite pass, so a
+	// boundary whose new version requires the target is never sent back to raise
+	// it (which would recurse without end).
+	ctx = withVisiting(ctx, t.name)
 
 	present, err := presentVersions(ctx, cargoRoot, t.name)
 	if err != nil {
@@ -286,12 +291,6 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 		floor = latest
 	}
 
-	// A SemVer-breaking upgrade moves the target onto a new caret line: no currently
-	// locked version shares the floor's line, so a Cargo.toml constraint must be
-	// rewritten and APIs can change. An in-line bump is SemVer-compatible and cannot
-	// break the build, so it needs no cargo check.
-	broke := inLineVersion(floor, present) == ""
-
 	// Cheap skip: the crate already satisfies the floor within the target's SemVer
 	// line. A precise pin must still run so the exact version is landed.
 	if !t.isPrecise && floorSatisfiedInLine(t, present, floor) {
@@ -299,16 +298,28 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 		return false, nil
 	}
 
-	// Raise anything the new version itself requires but the lock holds below it
-	// (e.g. regex-automata 0.4.19 needs regex-syntax ^0.8.12 while a manifest pins
-	// regex-syntax = "=0.8.11"). The reverse-dependency plan below only widens the
-	// target's dependents, so without this the target's `cargo update` would fail
-	// unless the caller happened to list the prerequisite first.
-	present, prereqBroke, err := landTargetPrerequisites(ctx, cargoRoot, t, floor, present)
+	// A SemVer-breaking upgrade moves the target onto a new caret line: no version
+	// locked at the start shares the floor's line, so a Cargo.toml constraint is
+	// rewritten and APIs can change. An in-line bump is SemVer-compatible and cannot
+	// break the build, so it needs no cargo check. This is judged against the lock
+	// before the run, so it still holds if a prerequisite pass moved the target.
+	crossLine := inLineVersion(floor, present) == ""
+
+	// Fetch the target's tree and land its prerequisites (see prepareTarget).
+	prep, err := prepareTarget(ctx, cargoRoot, t, floor, present)
 	if err != nil {
 		return false, err
 	}
-	broke = broke || prereqBroke
+	switch {
+	case prep.pinnedDirectly:
+		// A direct lockfile pin edits no manifest constraint, so it is not
+		// SemVer-breaking on its own.
+		return prep.broke, nil
+	case prep.done:
+		return crossLine || prep.broke, nil
+	}
+	present = prep.present
+	broke := crossLine || prep.broke
 
 	// Compute the minimal reverse-dependency upgrade plan.
 	members, _, err := workspaceLayout(ctx, cargoRoot)
@@ -319,34 +330,13 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 	for _, m := range members {
 		memberSet[m.name] = true
 	}
-
-	// Scope the inverted-tree query so cargo emits a single tree even when the
-	// crate is locked at multiple versions (see invertedTreeSpec).
-	treeSpec, err := invertedTreeSpec(t.name, t, present)
-	if err != nil {
-		return false, err
-	}
-
-	// Fetch the inverted tree up front. An empty tree (ErrCrateNotActivated) means
-	// the crate is locked but not activated in this query's view — there are no
-	// dependents to widen, so the reverse-dependency engine cannot run. Fall back to
-	// a direct lockfile pin instead of aborting the whole bump. A direct pin edits no
-	// manifest constraint, so it is not SemVer-breaking.
-	treeText, err := cargoTreeInverted(ctx, cargoRoot, treeSpec)
-	if errors.Is(err, ErrCrateNotActivated) {
-		pinLockedDependency(ctx, cargoRoot, t, floor, present)
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
+	treeText := prep.treeText
 
 	plan, err := revdep.Calculate(ctx, t.name, floor, revdep.Options{
 		Tree: func(context.Context, string) (string, error) {
 			return treeText, nil
 		},
-		IndexURL:         cratesIndexBaseURL + "/",
-		HTTP:             indexHTTPClient,
+		Index:            indexClientFrom(ctx),
 		WorkspaceMembers: memberSet,
 	})
 	if err != nil {
@@ -361,10 +351,14 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 		// (The versioned forms fall through to the land path below, even on an empty
 		// plan, so an @version floor is advanced to the latest in its line.)
 		log.Infof("%s: constraints already permit >= %s; refreshing the lock", t.name, floor)
+		treeSpec, err := invertedTreeSpec(t.name, t, present)
+		if err != nil {
+			return false, err
+		}
 		if err := runCargoUpdate(ctx, cargoRoot, []string{treeSpec}, "--precise", floor); err != nil {
 			return false, err
 		}
-		return false, nil
+		return prep.broke, nil
 	}
 
 	// Widen each gating direct dependency's Cargo.toml constraint.

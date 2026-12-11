@@ -19,10 +19,29 @@ import (
 // requirements, as recorded in the crates.io sparse index.
 type indexFetch func(ctx context.Context, name string) ([]revdep.IndexVersion, error)
 
-// newIndexFetch returns an indexFetch backed by the crates.io sparse index (or the
-// stub cratesIndexBaseURL points at in tests), caching per crate for its lifetime.
-func newIndexFetch() indexFetch {
-	return revdep.NewClient(cratesIndexBaseURL+"/", indexHTTPClient).Fetch
+// indexClientKey carries one crates.io index client through a DoUpdate run, so
+// its per-crate cache is shared by every prerequisite check and reverse-dependency
+// plan in the run instead of refetching the same index entries.
+type indexClientKey struct{}
+
+// withIndexClient returns a context carrying a fresh index client for one run.
+func withIndexClient(ctx context.Context) context.Context {
+	return context.WithValue(ctx, indexClientKey{}, newIndexClient())
+}
+
+// indexClientFrom returns the run's index client, or a new one when the context
+// carries none (a direct call outside DoUpdate).
+func indexClientFrom(ctx context.Context) *revdep.Client {
+	if c, ok := ctx.Value(indexClientKey{}).(*revdep.Client); ok {
+		return c
+	}
+	return newIndexClient()
+}
+
+// newIndexClient returns a client for the crates.io sparse index (or the stub
+// cratesIndexBaseURL points at in tests).
+func newIndexClient() *revdep.Client {
+	return revdep.NewClient(cratesIndexBaseURL+"/", indexHTTPClient)
 }
 
 // prerequisite is a crate that must be raised to `to` before another crate can
@@ -83,51 +102,54 @@ func findPrerequisites(ctx context.Context, fetch indexFetch, locked []CargoPack
 		return nil, nil
 	}
 
-	// The target's current lock entry says which dependencies are active (and at
-	// which version, when a dependency is locked more than once).
-	active := map[string]string{}
-	for _, p := range locked {
-		if p.Name != name || p.Version != from {
-			continue
-		}
-		for _, id := range p.Dependencies {
-			if dep, ver, ok := strings.Cut(id, "@"); ok {
-				active[dep] = ver
-			}
-		}
-	}
+	// The target's current lock entry says which dependencies are active. When that
+	// entry is gone (an earlier manifest edit re-resolved the lock), activation is
+	// unknown, so optional dependencies are treated as active: raising one that is
+	// not needed is harmless, while skipping one that is needed fails the update.
+	active, fromLocked := activeDependencies(locked, name, from)
 
-	var out []prerequisite
-	seen := map[string]bool{}
+	// Group the requirements per crate: a crate can be listed more than once (as a
+	// normal and a build dependency, or under several [target.'cfg(..)'] tables),
+	// and the locked version must satisfy all of them.
+	var order []string
+	reqs := map[string][]revdep.Requirement{}
+	reqText := map[string][]string{}
 	for _, dep := range record.Deps {
 		if dep.Kind == "dev" {
 			continue
 		}
 		crate := dep.CrateName()
-		if _, ok := active[crate]; !ok && dep.Optional {
-			continue
-		}
-		if seen[crate] {
+		if !active[crate] && dep.Optional && fromLocked {
 			continue
 		}
 		req, rerr := revdep.ParseRequirement(dep.Req)
 		if rerr != nil {
 			continue
 		}
+		if _, ok := reqs[crate]; !ok {
+			order = append(order, crate)
+		}
+		reqs[crate] = append(reqs[crate], req)
+		reqText[crate] = append(reqText[crate], dep.Req)
+	}
+
+	var out []prerequisite
+	for _, crate := range order {
 		present := lockedVersionsOf(locked, crate)
-		if len(present) == 0 || anyMatches(req, present) {
+		if len(present) == 0 || anyMatches(reqs[crate], present) {
 			continue
 		}
+		joined := strings.Join(reqText[crate], ", ")
 
-		// Raise the locked instance in the requirement's line to the lowest
-		// published version that satisfies it.
-		minVer, ok, ferr := minSatisfying(ctx, fetch, crate, req)
+		// Raise the locked instance in the requirements' line to the lowest
+		// published version that satisfies all of them.
+		minVer, ok, ferr := minSatisfying(ctx, fetch, crate, reqs[crate])
 		if ferr != nil {
 			return nil, ferr
 		}
 		if !ok {
 			return nil, fmt.Errorf("%w: %s %s requires %s %s, which no published version satisfies",
-				ErrNoCompatibleVersion, name, to, crate, dep.Req)
+				ErrNoCompatibleVersion, name, to, crate, joined)
 		}
 		cur := inLineVersion(minVer, present)
 		if cur == "" || !isDowngrade(minVer, cur) {
@@ -135,16 +157,45 @@ func findPrerequisites(ctx context.Context, fetch indexFetch, locked []CargoPack
 			// instance is already at or above it.
 			continue
 		}
-		seen[crate] = true
-		out = append(out, prerequisite{crate: crate, from: cur, to: minVer, req: dep.Req})
+		out = append(out, prerequisite{crate: crate, from: cur, to: minVer, req: joined})
 	}
 	return out, nil
 }
 
-// anyMatches reports whether any of the given versions satisfies req.
-func anyMatches(req revdep.Requirement, versions []string) bool {
+// activeDependencies returns the dependency names listed by the lock entry for
+// name@version, and whether that entry exists.
+func activeDependencies(locked []CargoPackage, name, version string) (map[string]bool, bool) {
+	active := map[string]bool{}
+	found := false
+	for _, p := range locked {
+		if p.Name != name || p.Version != version {
+			continue
+		}
+		found = true
+		for _, id := range p.Dependencies {
+			if dep, _, ok := strings.Cut(id, "@"); ok {
+				active[dep] = true
+			}
+		}
+	}
+	return active, found
+}
+
+// matchesAll reports whether v satisfies every requirement.
+func matchesAll(reqs []revdep.Requirement, v revdep.Version) bool {
+	for _, r := range reqs {
+		if !r.Matches(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// anyMatches reports whether any of the given versions satisfies every
+// requirement.
+func anyMatches(reqs []revdep.Requirement, versions []string) bool {
 	for _, s := range versions {
-		if v, err := revdep.ParseVersion(s); err == nil && req.Matches(v) {
+		if v, err := revdep.ParseVersion(s); err == nil && matchesAll(reqs, v) {
 			return true
 		}
 	}
@@ -152,8 +203,8 @@ func anyMatches(req revdep.Requirement, versions []string) bool {
 }
 
 // minSatisfying returns the lowest non-yanked published version of crate that
-// satisfies req.
-func minSatisfying(ctx context.Context, fetch indexFetch, crate string, req revdep.Requirement) (string, bool, error) {
+// satisfies every requirement.
+func minSatisfying(ctx context.Context, fetch indexFetch, crate string, reqs []revdep.Requirement) (string, bool, error) {
 	versions, err := fetch(ctx, crate)
 	if err != nil {
 		return "", false, fmt.Errorf("reading index entry for %s: %w", crate, err)
@@ -164,7 +215,7 @@ func minSatisfying(ctx context.Context, fetch indexFetch, crate string, req revd
 			continue
 		}
 		v, perr := revdep.ParseVersion(iv.Vers)
-		if perr != nil || !req.Matches(v) {
+		if perr != nil || !matchesAll(reqs, v) {
 			continue
 		}
 		if best == nil || v.Compare(*best) < 0 {
@@ -216,7 +267,7 @@ func landPrerequisites(ctx context.Context, cargoRoot, name, from, to string) (l
 	if err != nil {
 		return false, false, err
 	}
-	prereqs, err := findPrerequisites(ctx, newIndexFetch(), locked, name, from, to)
+	prereqs, err := findPrerequisites(ctx, indexClientFrom(ctx).Fetch, locked, name, from, to)
 	if err != nil {
 		return false, false, err
 	}
@@ -239,33 +290,127 @@ func landPrerequisites(ctx context.Context, cargoRoot, name, from, to string) (l
 	return landed, broke, nil
 }
 
-// landTargetPrerequisites raises anything the target's new version requires but
-// the lock holds below it (e.g. regex-automata 0.4.19 needs regex-syntax ^0.8.12
-// while a manifest pins regex-syntax = "=0.8.11"). The reverse-dependency plan only
-// widens the target's dependents, so without this the target's `cargo update` would
-// fail unless the caller happened to list the prerequisite first. It returns the
-// target's locked versions, re-read if anything was landed.
-func landTargetPrerequisites(ctx context.Context, cargoRoot string, t target, floor string, present []string) ([]string, bool, error) {
-	fromLine := floor
+// preparedTarget is the state upgradeReverseDependencies plans against, after the
+// target's prerequisites have landed.
+type preparedTarget struct {
+	present  []string // the target's locked versions, re-read if prerequisites moved the lock
+	treeText string   // the target's inverted dependency tree
+	broke    bool     // a prerequisite upgrade was SemVer-breaking
+	done     bool     // nothing left to plan: prerequisites already landed the target
+	// pinnedDirectly: the tree cannot see the target, so it was pinned in the lock
+	// directly (no dependents to widen); nothing left to plan.
+	pinnedDirectly bool
+}
+
+// prepareTarget fetches the target's inverted tree and raises anything the
+// target's new version requires but the lock holds below it (e.g. regex-automata
+// 0.4.19 needs regex-syntax ^0.8.12 while a manifest pins regex-syntax =
+// "=0.8.11"). The reverse-dependency plan only widens the target's dependents, so
+// without this the target's `cargo update` would fail unless the caller happened
+// to list the prerequisite first.
+//
+// A crate the tree cannot see (ErrCrateNotActivated, e.g. a cfg(windows)-only
+// dependency) has no dependents to widen and is pinned directly. Such a bump must
+// never abort the run, so its prerequisites are best-effort there: a failure is
+// rolled back and logged, and the direct pin is still attempted.
+//
+// Landing prerequisites can move the target itself (a prerequisite's plan may pin
+// it as a boundary), so afterwards the skip is re-checked and the tree re-fetched
+// against the refreshed lock.
+func prepareTarget(ctx context.Context, cargoRoot string, t target, floor string, present []string) (preparedTarget, error) {
+	log := clog.FromContext(ctx)
+	p := preparedTarget{present: present}
+
+	treeText, err := targetTree(ctx, cargoRoot, t, present)
+	if errors.Is(err, ErrCrateNotActivated) {
+		p.present = landInactivePrerequisites(ctx, cargoRoot, t, floor, present)
+		pinLockedDependency(ctx, cargoRoot, t, floor, p.present)
+		p.pinnedDirectly = true
+		return p, nil
+	}
+	if err != nil {
+		return p, err
+	}
+	p.treeText = treeText
+
+	landed, broke, err := landPrerequisites(ctx, cargoRoot, t.name, targetFrom(t, floor, present), floor)
+	if err != nil {
+		return p, err
+	}
+	p.broke = broke
+	if !landed {
+		return p, nil
+	}
+
+	if p.present, err = presentVersions(ctx, cargoRoot, t.name); err != nil {
+		return p, err
+	}
+	if !t.isPrecise && floorSatisfiedInLine(t, p.present, floor) {
+		log.Infof("%s already satisfies >= %s after raising its prerequisites", t.name, floor)
+		p.done = true
+		return p, nil
+	}
+	p.treeText, err = targetTree(ctx, cargoRoot, t, p.present)
+	if errors.Is(err, ErrCrateNotActivated) {
+		pinLockedDependency(ctx, cargoRoot, t, floor, p.present)
+		p.pinnedDirectly = true
+		return p, nil
+	}
+	return p, err
+}
+
+// targetTree returns the target's inverted dependency tree, scoped so cargo emits
+// a single tree even when the crate is locked at several versions (see
+// invertedTreeSpec).
+func targetTree(ctx context.Context, cargoRoot string, t target, present []string) (string, error) {
+	treeSpec, err := invertedTreeSpec(t.name, t, present)
+	if err != nil {
+		return "", err
+	}
+	return cargoTreeInverted(ctx, cargoRoot, treeSpec)
+}
+
+// targetFrom returns the locked version of the target being replaced: the
+// instance in the requested line (the "from" version for =precise), or the
+// highest locked version for a move onto a new line.
+func targetFrom(t target, floor string, present []string) string {
+	line := floor
 	if t.isPrecise {
-		fromLine = t.version
+		line = t.version
 	}
-	from := inLineVersion(fromLine, present)
-	if from == "" {
-		from = maxVersion(present)
+	if from := inLineVersion(line, present); from != "" {
+		return from
 	}
-	landed, broke, err := landPrerequisites(ctx, cargoRoot, t.name, from, floor)
-	if err != nil || !landed {
-		return present, broke, err
+	return maxVersion(present)
+}
+
+// landInactivePrerequisites raises the prerequisites of a crate the tree cannot
+// see, best-effort: on failure it restores the files the attempt touched and logs
+// a warning instead of aborting. It returns the target's locked versions.
+func landInactivePrerequisites(ctx context.Context, cargoRoot string, t target, floor string, present []string) []string {
+	log := clog.FromContext(ctx)
+	snap := snapshotProject(ctx, cargoRoot)
+	landed, _, err := landPrerequisites(ctx, cargoRoot, t.name, targetFrom(t, floor, present), floor)
+	if err != nil {
+		log.Warnf("could not raise the prerequisites of inactive dependency %s %s (%v); continuing without them", t.name, floor, err)
+		if rerr := snap.restore(ctx); rerr != nil {
+			log.Warnf("restoring the project after the failed prerequisite raise: %v", rerr)
+		}
+		return present
 	}
-	present, err = presentVersions(ctx, cargoRoot, t.name)
-	return present, broke, err
+	if !landed {
+		return present
+	}
+	if after, perr := presentVersions(ctx, cargoRoot, t.name); perr == nil {
+		return after
+	}
+	return present
 }
 
 // landBoundaryPrerequisites raises anything a boundary crate's new version requires
 // but the lock holds below it, before the boundary is pinned. The target's own
-// prerequisites were landed by landTargetPrerequisites, so a boundary that is the
-// target is skipped. It returns the lock, re-read if anything was landed.
+// prerequisites were landed by prepareTarget, so a boundary that is the target is
+// skipped. It returns the lock, re-read if anything was landed.
 func landBoundaryPrerequisites(ctx context.Context, cargoRoot string, t target, b revdep.Boundary, locked []CargoPackage) ([]CargoPackage, bool, error) {
 	if b.Crate == t.name {
 		return locked, false, nil

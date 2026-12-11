@@ -7,6 +7,8 @@ package rust
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -117,6 +119,36 @@ func Test_findPrerequisites(t *testing.T) {
 			want:   []prerequisite{{crate: "regex-syntax", from: "0.8.11", to: "0.8.13", req: "^0.8.12"}},
 		},
 		{
+			// A crate listed twice (normal and build) must satisfy both: the stricter
+			// requirement wins, not whichever is listed first.
+			name: "every requirement for a crate is honored",
+			index: map[string][]revdep.IndexVersion{
+				"regex-automata": {
+					{Name: "regex-automata", Vers: "0.4.18"},
+					{Name: "regex-automata", Vers: "0.4.19", Deps: []revdep.IndexDep{
+						{Name: "regex-syntax", Req: "^0.8.12"},
+						{Name: "regex-syntax", Req: "^0.8.13", Kind: "build"},
+					}},
+				},
+				"regex-syntax": syntaxVersions,
+			},
+			locked: lockWith("0.8.11", true),
+			to:     "0.4.19",
+			want:   []prerequisite{{crate: "regex-syntax", from: "0.8.11", to: "0.8.13", req: "^0.8.12, ^0.8.13"}},
+		},
+		{
+			// The old lock entry is gone (an earlier edit re-resolved the lock), so
+			// activation is unknown and the optional dependency counts.
+			name:  "optional dependency counts when the from entry is missing",
+			index: map[string][]revdep.IndexVersion{"regex-automata": automata("^0.8.12", true), "regex-syntax": syntaxVersions},
+			locked: []CargoPackage{
+				{Name: "regex-automata", Version: "0.4.17", Source: "registry"},
+				{Name: "regex-syntax", Version: "0.8.11", Source: "registry"},
+			},
+			to:   "0.4.19",
+			want: []prerequisite{{crate: "regex-syntax", from: "0.8.11", to: "0.8.12", req: "^0.8.12"}},
+		},
+		{
 			name: "unsatisfiable requirement is an error",
 			index: map[string][]revdep.IndexVersion{
 				"regex-automata": automata("^0.8.99", true),
@@ -151,6 +183,60 @@ func Test_withVisiting(t *testing.T) {
 	ctx2 := withVisiting(ctx, "b")
 	require.Equal(t, map[string]bool{"a": true}, visitingFrom(ctx), "the parent context must not see the child's entries")
 	require.Equal(t, map[string]bool{"a": true, "b": true}, visitingFrom(ctx2))
+}
+
+func Test_indexClientShared(t *testing.T) {
+	ctx := withIndexClient(context.Background())
+	require.Same(t, indexClientFrom(ctx), indexClientFrom(ctx), "one run must share one index client")
+	require.NotSame(t, indexClientFrom(context.Background()), indexClientFrom(context.Background()))
+}
+
+// Test_landPrerequisites_skipsInProgress checks the cycle guard: a prerequisite
+// that is already being upgraded further up (here, the target of the run) is not
+// raised again. No cargo is run: the lock is parsed from disk and the index is a
+// stub, and the skipped prerequisite is the only one.
+func Test_landPrerequisites_skipsInProgress(t *testing.T) {
+	const automataIndex = `{"name":"regex-automata","vers":"0.4.18","deps":[{"name":"regex-syntax","req":"^0.8.5","kind":"normal","optional":false}],"yanked":false}
+{"name":"regex-automata","vers":"0.4.19","deps":[{"name":"regex-syntax","req":"^0.8.12","kind":"normal","optional":false}],"yanked":false}
+`
+	const syntaxIndex = `{"name":"regex-syntax","vers":"0.8.11","deps":[],"yanked":false}
+{"name":"regex-syntax","vers":"0.8.12","deps":[],"yanked":false}
+`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/re/ge/regex-automata":
+			_, _ = w.Write([]byte(automataIndex))
+		case "/re/ge/regex-syntax":
+			_, _ = w.Write([]byte(syntaxIndex))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	orig := cratesIndexBaseURL
+	cratesIndexBaseURL = srv.URL
+	t.Cleanup(func() { cratesIndexBaseURL = orig })
+
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "Cargo.lock"), `version = 4
+
+[[package]]
+name = "regex-automata"
+version = "0.4.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["regex-syntax"]
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+`)
+
+	ctx := withVisiting(withIndexClient(context.Background()), "regex-syntax")
+	landed, broke, err := landPrerequisites(ctx, root, "regex-automata", "0.4.18", "0.4.19")
+	require.NoError(t, err)
+	require.False(t, landed, "a prerequisite already in progress must not be raised again")
+	require.False(t, broke)
 }
 
 // scaffoldExactPinnedRegex writes a crate shaped like cg-pcre2: regex-automata and
