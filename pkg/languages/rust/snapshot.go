@@ -51,7 +51,7 @@ func snapshotProject(ctx context.Context, cargoRoot string) *projectSnapshot {
 		if _, ok := snap.files[p]; ok {
 			continue
 		}
-		info, err := os.Stat(p)
+		info, err := os.Stat(p) // #nosec G703 - paths are this project's own manifests, as reported by cargo
 		if errors.Is(err, os.ErrNotExist) {
 			continue // nothing to restore; a workspace may have no root manifest of its own
 		}
