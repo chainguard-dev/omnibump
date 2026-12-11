@@ -24,7 +24,25 @@ var checkBuild = CargoCheck
 
 // DoUpdate performs the actual update of Rust package dependencies.
 // Ported from cargobump/pkg/update.go.
+//
+// If an update step fails, Cargo.lock and the workspace manifests are restored to
+// their state before the run, so a failed bump leaves no partial edits behind. The
+// one exception is ErrUpgradeBrokeBuild: every upgrade landed and only the final
+// `cargo check` failed, and those edits are deliberately left on disk for the
+// caller to inspect or discard.
 func DoUpdate(ctx context.Context, packages map[string]*Package, cargoPackages []CargoPackage, cfg *UpdateConfig) error {
+	snap := snapshotProject(ctx, cfg.CargoRoot)
+	err := doUpdate(ctx, packages, cargoPackages, cfg)
+	if err != nil && !errors.Is(err, ErrUpgradeBrokeBuild) {
+		clog.FromContext(ctx).Warnf("Update failed; restoring Cargo.lock and the workspace manifests")
+		if rerr := snap.restore(ctx); rerr != nil {
+			return errors.Join(err, fmt.Errorf("restoring the project after the failed update: %w", rerr))
+		}
+	}
+	return err
+}
+
+func doUpdate(ctx context.Context, packages map[string]*Package, cargoPackages []CargoPackage, cfg *UpdateConfig) error {
 	log := clog.FromContext(ctx)
 
 	// Run 'cargo update' prior to upgrading any dependency
@@ -281,6 +299,17 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 		return false, nil
 	}
 
+	// Raise anything the new version itself requires but the lock holds below it
+	// (e.g. regex-automata 0.4.19 needs regex-syntax ^0.8.12 while a manifest pins
+	// regex-syntax = "=0.8.11"). The reverse-dependency plan below only widens the
+	// target's dependents, so without this the target's `cargo update` would fail
+	// unless the caller happened to list the prerequisite first.
+	present, prereqBroke, err := landTargetPrerequisites(ctx, cargoRoot, t, floor, present)
+	if err != nil {
+		return false, err
+	}
+	broke = broke || prereqBroke
+
 	// Compute the minimal reverse-dependency upgrade plan.
 	members, _, err := workspaceLayout(ctx, cargoRoot)
 	if err != nil {
@@ -357,6 +386,13 @@ func upgradeReverseDependencies(ctx context.Context, cargoRoot string, arg strin
 		if err != nil {
 			return false, err
 		}
+		// A boundary moving to a new version can carry new requirements of its own
+		// that a manifest pin holds back; raise those first.
+		locked, bBroke, err := landBoundaryPrerequisites(ctx, cargoRoot, t, b, locked)
+		if err != nil {
+			return false, err
+		}
+		broke = broke || bBroke
 		spec, skip := boundaryPinSpec(b, lockedVersionsOf(locked, b.Crate))
 		if skip {
 			log.Infof("%s is already at %s; nothing to pin", b.Crate, b.To)

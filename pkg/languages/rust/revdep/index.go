@@ -58,6 +58,12 @@ func (d IndexDep) crate() string {
 	return d.Name
 }
 
+// CrateName returns the actual published crate name this dep resolves to,
+// following a rename (`package = "..."`).
+func (d IndexDep) CrateName() string {
+	return d.crate()
+}
+
 // IndexVersion mirrors a single line of a sparse-index file.
 type IndexVersion struct {
 	Name   string     `json:"name"`
