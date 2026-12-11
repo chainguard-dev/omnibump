@@ -149,6 +149,31 @@ func Test_findPrerequisites(t *testing.T) {
 			want: []prerequisite{{crate: "regex-syntax", from: "0.8.11", to: "0.8.12", req: "^0.8.12"}},
 		},
 		{
+			// combine 4.6 depends on bytes ^1 and, renamed as bytes_05, on bytes ^0.5.
+			// Each local name is its own locked instance: with only bytes 1.x locked,
+			// ^1 is satisfied and ^0.5 is a line cargo adds alongside, so nothing is
+			// raised and no conflict is reported.
+			name: "renamed dependency on another line is its own group",
+			index: map[string][]revdep.IndexVersion{
+				"regex-automata": {
+					{Name: "regex-automata", Vers: "0.4.18"},
+					{Name: "regex-automata", Vers: "0.4.19", Deps: []revdep.IndexDep{
+						{Name: "bytes", Req: "^1", Optional: true},
+						{Name: "bytes_05", Package: "bytes", Req: "^0.5", Optional: true},
+					}},
+				},
+				"bytes": {
+					{Name: "bytes", Vers: "0.5.6"},
+					{Name: "bytes", Vers: "1.10.1"},
+				},
+			},
+			locked: []CargoPackage{
+				{Name: "regex-automata", Version: "0.4.18", Source: "registry", Dependencies: []string{"bytes@1.10.1"}},
+				{Name: "bytes", Version: "1.10.1", Source: "registry"},
+			},
+			to: "0.4.19",
+		},
+		{
 			name: "unsatisfiable requirement is an error",
 			index: map[string][]revdep.IndexVersion{
 				"regex-automata": automata("^0.8.99", true),

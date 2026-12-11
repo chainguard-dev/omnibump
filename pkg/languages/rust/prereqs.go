@@ -108,12 +108,19 @@ func findPrerequisites(ctx context.Context, fetch indexFetch, locked []CargoPack
 	// not needed is harmless, while skipping one that is needed fails the update.
 	active, fromLocked := activeDependencies(locked, name, from)
 
-	// Group the requirements per crate: a crate can be listed more than once (as a
-	// normal and a build dependency, or under several [target.'cfg(..)'] tables),
-	// and the locked version must satisfy all of them.
+	// Group the requirements per local dependency name: a dependency can be listed
+	// more than once (as a normal and a build dependency, or under several
+	// [target.'cfg(..)'] tables), and the locked version must satisfy all of them.
+	// A rename (`bytes_05 = { package = "bytes", ... }`) is its own locked instance,
+	// usually on another SemVer line, so it is a separate group, as in
+	// revdep.MinVersionRequiring.
+	type reqGroup struct {
+		crate string
+		reqs  []revdep.Requirement
+		text  []string
+	}
 	var order []string
-	reqs := map[string][]revdep.Requirement{}
-	reqText := map[string][]string{}
+	groups := map[string]*reqGroup{}
 	for _, dep := range record.Deps {
 		if dep.Kind == "dev" {
 			continue
@@ -126,24 +133,29 @@ func findPrerequisites(ctx context.Context, fetch indexFetch, locked []CargoPack
 		if rerr != nil {
 			continue
 		}
-		if _, ok := reqs[crate]; !ok {
-			order = append(order, crate)
+		g, ok := groups[dep.Name]
+		if !ok {
+			g = &reqGroup{crate: crate}
+			groups[dep.Name] = g
+			order = append(order, dep.Name)
 		}
-		reqs[crate] = append(reqs[crate], req)
-		reqText[crate] = append(reqText[crate], dep.Req)
+		g.reqs = append(g.reqs, req)
+		g.text = append(g.text, dep.Req)
 	}
 
 	var out []prerequisite
-	for _, crate := range order {
+	for _, key := range order {
+		g := groups[key]
+		crate := g.crate
 		present := lockedVersionsOf(locked, crate)
-		if len(present) == 0 || anyMatches(reqs[crate], present) {
+		if len(present) == 0 || anyMatches(g.reqs, present) {
 			continue
 		}
-		joined := strings.Join(reqText[crate], ", ")
+		joined := strings.Join(g.text, ", ")
 
 		// Raise the locked instance in the requirements' line to the lowest
 		// published version that satisfies all of them.
-		minVer, ok, ferr := minSatisfying(ctx, fetch, crate, reqs[crate])
+		minVer, ok, ferr := minSatisfying(ctx, fetch, crate, g.reqs)
 		if ferr != nil {
 			return nil, ferr
 		}
