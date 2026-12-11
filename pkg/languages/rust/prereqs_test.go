@@ -312,8 +312,58 @@ func Test_ExactPinnedPrerequisite(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "0.4.19", lockedVersion(updated, "regex-automata"))
 			require.Equal(t, "0.8.12", lockedVersion(updated, "regex-syntax"), "regex-syntax must land at the minimum regex-automata 0.4.19 accepts")
+
+			// AUTO-2276: the exact pins stay exact, on the versions now locked.
+			manifest, err := os.ReadFile(filepath.Join(cargoRoot, "Cargo.toml"))
+			require.NoError(t, err)
+			require.Contains(t, string(manifest), `regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "meta"] }`)
+			require.Contains(t, string(manifest), `regex-syntax = { version = "=0.8.12", default-features = false, features = ["std"] }`)
 		})
 	}
+}
+
+// Test_ExactPinnedWorkspaceInherited checks AUTO-2276 for workspace-inherited
+// dependencies in the plain-string form: exact pins in the root
+// [workspace.dependencies] table are rewritten as exact pins on the versions that
+// land, and the lock matches. Needs network access.
+func Test_ExactPinnedWorkspaceInherited(t *testing.T) {
+	cargoRoot := t.TempDir()
+	writeFile(t, filepath.Join(cargoRoot, "Cargo.toml"), `[workspace]
+members = ["member"]
+resolver = "2"
+
+[workspace.dependencies]
+# Pinned exactly; review every update.
+regex-automata = "=0.4.18"
+regex-syntax = "=0.8.11"
+`)
+	writeFile(t, filepath.Join(cargoRoot, "member", "Cargo.toml"), `[package]
+name = "member"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+regex-automata = { workspace = true }
+regex-syntax = { workspace = true }
+`)
+	writeFile(t, filepath.Join(cargoRoot, "member", "src", "lib.rs"), "")
+	generateLockfile(t, cargoRoot)
+
+	base, err := GetCurrentPackages(context.Background(), cargoRoot)
+	require.NoError(t, err)
+	packages := map[string]*Package{"regex-automata": {Name: "regex-automata", Version: "0.4.19", Index: 0}}
+	require.NoError(t, DoUpdate(context.Background(), packages, base, &UpdateConfig{CargoRoot: cargoRoot}))
+
+	root, err := os.ReadFile(filepath.Join(cargoRoot, "Cargo.toml"))
+	require.NoError(t, err)
+	require.Contains(t, string(root), `regex-automata = "=0.4.19"`)
+	require.Contains(t, string(root), `regex-syntax = "=0.8.12"`)
+	require.Contains(t, string(root), "# Pinned exactly; review every update.")
+
+	updated, err := GetCurrentPackages(context.Background(), cargoRoot)
+	require.NoError(t, err)
+	require.Equal(t, "0.4.19", lockedVersion(updated, "regex-automata"))
+	require.Equal(t, "0.8.12", lockedVersion(updated, "regex-syntax"))
 }
 
 // Test_ExactPinWithLaterFeature is an end-to-end check of AUTO-2275 / omnibump#267:
@@ -321,7 +371,8 @@ func Test_ExactPinnedPrerequisite(t *testing.T) {
 // release lacked (memchr's "std" arrived after 2.0.0). Writing the truncated caret
 // "2" made `cargo add` validate features against 2.0.0 and fail; the widened
 // requirement must start at the requested version and keep the declaration's
-// features. Needs network access.
+// features. The pin stays exact (AUTO-2276), so `cargo add memchr@=2.8.4` checks
+// the features against 2.8.4 itself. Needs network access.
 func Test_ExactPinWithLaterFeature(t *testing.T) {
 	root := t.TempDir()
 	manifestPath := filepath.Join(root, "Cargo.toml")
@@ -349,7 +400,7 @@ memchr = { version = "=2.8.3", default-features = false, features = ["std"] }
 
 	manifest, err := os.ReadFile(manifestPath)
 	require.NoError(t, err)
-	require.Contains(t, string(manifest), `memchr = { version = "2.8.4", default-features = false, features = ["std"] }`)
+	require.Contains(t, string(manifest), `memchr = { version = "=2.8.4", default-features = false, features = ["std"] }`)
 }
 
 // Test_FailedUpdateRestoresProject checks that when a later package in the run

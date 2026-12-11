@@ -410,6 +410,48 @@ func depRequirement(v interface{}) string {
 	return ""
 }
 
+// isExactPin reports whether a Cargo version requirement pins one exact version:
+// a single `=` comparator naming major.minor.patch (optionally with a pre-release),
+// such as "=0.4.18" or "= 1.2.3-rc.1". A partial "=0.4" matches the whole 0.4.x
+// line in cargo, and ranges (">=", "<=", comma lists) are not pins, so neither
+// counts.
+func isExactPin(req string) bool {
+	r := strings.TrimSpace(req)
+	if !strings.HasPrefix(r, "=") || strings.Contains(r, ",") {
+		return false
+	}
+	v := strings.TrimSpace(r[1:])
+	if i := strings.IndexAny(v, "-+"); i >= 0 {
+		v = v[:i]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || strings.Trim(p, "0123456789") != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// newRequirement chooses the requirement to write for a dependency that must now
+// allow at least minVersion. An existing exact pin stays exact, pinned to
+// minVersion, so a project that reviews every update keeps that control and the
+// manifest cannot drift back below the fix (AUTO-2276). Any other style is written
+// as the floor caret requirement (see floorConstraint).
+func newRequirement(oldReq, minVersion string) string {
+	if isExactPin(oldReq) {
+		v := minVersion
+		if i := strings.IndexByte(v, '+'); i >= 0 {
+			v = v[:i] // build metadata is not significant to matching
+		}
+		return "=" + v
+	}
+	return floorConstraint(minVersion)
+}
+
 // workspaceDependencyRequirement returns the version requirement of `name` in the
 // [workspace.dependencies] table of the root Cargo.toml at path, or "" when the
 // crate is absent or declares no version.

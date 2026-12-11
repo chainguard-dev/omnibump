@@ -160,6 +160,56 @@ func Test_requirementAllows(t *testing.T) {
 	}
 }
 
+// Test_decodeManifestSections_exactPins checks that an exact pin is recorded as
+// written in both the plain-string and inline-table forms, so a bump can keep it
+// exact (AUTO-2276).
+func Test_decodeManifestSections_exactPins(t *testing.T) {
+	manifest := []byte(`
+[package]
+name = "cg-pcre2"
+
+[dependencies]
+regex-automata = { version = "=0.4.18", default-features = false, features = ["std"] }
+regex-syntax = "=0.8.11"
+`)
+	got, err := decodeManifestSections(manifest, "cg-pcre2", "regex-automata")
+	require.NoError(t, err)
+	require.Equal(t, []manifestSection{{member: "cg-pcre2", registry: true, req: "=0.4.18"}}, got)
+
+	got, err = decodeManifestSections(manifest, "cg-pcre2", "regex-syntax")
+	require.NoError(t, err)
+	require.Equal(t, []manifestSection{{member: "cg-pcre2", registry: true, req: "=0.8.11"}}, got)
+}
+
+// Test_newRequirement checks that an exact pin is rewritten as an exact pin on
+// the new version, and that every other requirement style keeps the floor caret
+// requirement (AUTO-2276).
+func Test_newRequirement(t *testing.T) {
+	tests := []struct {
+		old, minVersion, want string
+	}{
+		{"=0.4.18", "0.4.19", "=0.4.19"},
+		{"= 0.8.11", "0.8.12", "=0.8.12"},
+		{" =2.8.3 ", "2.8.4", "=2.8.4"},
+		{"=1.2.3", "2.0.0", "=2.0.0"},
+		{"=0.10.0-rc.17", "0.10.0-rc.18", "=0.10.0-rc.18"},
+		{"=1.2.3", "1.2.4+build.5", "=1.2.4"},
+		// Not exact pins: written as the floor caret requirement.
+		{"0.4", "0.4.19", "0.4.19"},
+		{"^0.4.18", "0.4.19", "0.4.19"},
+		{"~0.4.18", "0.5.0", "0.5"},
+		{"=0.4", "0.5.0", "0.5"},
+		{">=0.4.18", "0.4.19", "0.4.19"},
+		{">=0.4.18, <0.4.19", "0.4.19", "0.4.19"},
+		{"", "2.0.0", "2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.old+"->"+tt.minVersion, func(t *testing.T) {
+			require.Equal(t, tt.want, newRequirement(tt.old, tt.minVersion))
+		})
+	}
+}
+
 // Test_workspaceDependencyRequirement reads the requirement of an inherited
 // dependency from the root [workspace.dependencies] table, in both forms.
 func Test_workspaceDependencyRequirement(t *testing.T) {
@@ -700,17 +750,41 @@ rand = { workspace = true }
 		return string(got)
 	}
 
+	apply := func(member, minVersion string) {
+		t.Helper()
+		exact, err := applyDirectEdit(ctx, cargoRoot, revdep.DirectEdit{Member: member, Dependency: "rand", MinVersion: minVersion}, floors)
+		require.NoError(t, err)
+		require.False(t, exact, "a caret requirement is not an exact pin")
+	}
+
 	// "0.9" admits 0.9.3: nothing is written.
-	require.NoError(t, applyDirectEdit(ctx, cargoRoot, revdep.DirectEdit{Member: "a", Dependency: "rand", MinVersion: "0.9.3"}, floors))
+	apply("a", "0.9.3")
 	require.Equal(t, rootManifest, readRoot())
 
 	// A higher floor from another member must be re-checked, not skipped.
-	require.NoError(t, applyDirectEdit(ctx, cargoRoot, revdep.DirectEdit{Member: "b", Dependency: "rand", MinVersion: "0.10.1"}, floors))
+	apply("b", "0.10.1")
 	require.Contains(t, readRoot(), `rand = "0.10.1"`)
 
 	// A lower floor afterwards must not narrow the requirement again.
-	require.NoError(t, applyDirectEdit(ctx, cargoRoot, revdep.DirectEdit{Member: "a", Dependency: "rand", MinVersion: "0.9.5"}, floors))
+	apply("a", "0.9.5")
 	require.Contains(t, readRoot(), `rand = "0.10.1"`)
+
+	// AUTO-2276: an exact pin in the shared root stays exact on the higher floor,
+	// is reported as exact even when a lower floor is skipped, and is never narrowed.
+	writeFile(t, rootPath, `[workspace]
+members = ["a", "b"]
+resolver = "2"
+
+[workspace.dependencies]
+rand = "=0.9.3"
+`)
+	floors = map[string]string{}
+	for _, step := range []struct{ member, minVersion string }{{"a", "0.9.4"}, {"b", "0.9.2"}} {
+		exact, err := applyDirectEdit(ctx, cargoRoot, revdep.DirectEdit{Member: step.member, Dependency: "rand", MinVersion: step.minVersion}, floors)
+		require.NoError(t, err)
+		require.True(t, exact)
+		require.Contains(t, readRoot(), `rand = "=0.9.4"`)
+	}
 }
 
 // Test_FamilyRefresh is an end-to-end check that bumping a family member advances its
