@@ -414,7 +414,7 @@ func depRequirement(v interface{}) string {
 // [workspace.dependencies] table of the root Cargo.toml at path, or "" when the
 // crate is absent or declares no version.
 func workspaceDependencyRequirement(path, name string) (string, error) {
-	data, err := os.ReadFile(filepath.Clean(path)) // #nosec G304 - the workspace root manifest reported by cargo metadata, not user input
+	data, err := os.ReadFile(filepath.Clean(path)) //nolint:gosec // path is the workspace-root Cargo.toml resolved from cargo metadata
 	if err != nil {
 		return "", fmt.Errorf("reading %s: %w", path, err)
 	}
@@ -456,35 +456,42 @@ var workspaceDepVersionRe = regexp.MustCompile(`(version\s*=\s*)"[^"]*"`)
 // rewrite the plain version form (`name = "0.2"`).
 var quotedStringRe = regexp.MustCompile(`"[^"]*"`)
 
-// bumpWorkspaceDependency rewrites the version constraint of `name` in the root
-// Cargo.toml's [workspace.dependencies] table to caret, editing only that one
-// value in place. It handles both the plain-string form (`name = "0.2"`) and the
-// inline-table form (`name = { version = "0.2", features = [...] }`), preserving
-// all other content, comments, and ordering. `cargo add` cannot manage the
-// [workspace.dependencies] table, so this scoped, section-anchored edit is used
-// for workspace-inherited deps.
-func bumpWorkspaceDependency(cargoTomlPath, name, caret string) error {
+// bumpWorkspaceDependency rewrites the version requirement of `name` in the root
+// Cargo.toml's [workspace.dependencies] table to req, editing only that one
+// value in place. It handles the plain-string form (`name = "0.2"`), the
+// inline-table form (`name = { version = "0.2", features = [...] }`) and the
+// table form (a `[workspace.dependencies.name]` header with its own `version =
+// "0.2"` line), preserving all other content, comments, and ordering. `cargo add`
+// cannot manage the [workspace.dependencies] table, so this scoped,
+// section-anchored edit is used for workspace-inherited deps.
+func bumpWorkspaceDependency(cargoTomlPath, name, req string) error {
 	data, err := os.ReadFile(filepath.Clean(cargoTomlPath)) //nolint:gosec // cargoTomlPath is the workspace-root Cargo.toml resolved from cargo metadata
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", cargoTomlPath, err)
 	}
 
+	const depsTable = "workspace.dependencies"
 	lines := strings.Split(string(data), "\n")
-	inSection := false
+	section := ""
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "[") {
-			inSection = trimmed == "[workspace.dependencies]"
-			continue
-		}
-		if !inSection {
+			section = tableHeader(trimmed)
 			continue
 		}
 		key, ok := manifestKey(trimmed)
-		if !ok || key != name {
+		if !ok {
 			continue
 		}
-		newLine, changed := replaceManifestVersion(line, caret)
+		switch {
+		case section == depsTable && key == name:
+			// name = "0.2" or name = { version = "0.2", ... }
+		case section == depsTable+"."+name && key == "version":
+			// [workspace.dependencies.name] / version = "0.2"
+		default:
+			continue
+		}
+		newLine, changed := replaceManifestVersion(line, req)
 		if !changed {
 			return fmt.Errorf("%w: could not locate a version to rewrite for %s in [workspace.dependencies] of %s",
 				ErrNoCompatibleVersion, name, cargoTomlPath)
@@ -496,6 +503,25 @@ func bumpWorkspaceDependency(cargoTomlPath, name, caret string) error {
 		return nil
 	}
 	return fmt.Errorf("%w: %s not found in [workspace.dependencies] of %s", ErrNoCompatibleVersion, name, cargoTomlPath)
+}
+
+// tableHeader returns the dotted key of a TOML table header line, with spaces
+// and quotes around each part removed (`[ workspace.dependencies."memchr" ] # x`
+// -> "workspace.dependencies.memchr"), or "" for an array-of-tables header or a
+// malformed one.
+func tableHeader(line string) string {
+	if strings.HasPrefix(line, "[[") {
+		return ""
+	}
+	end := strings.IndexByte(line, ']')
+	if end < 0 {
+		return ""
+	}
+	parts := strings.Split(line[1:end], ".")
+	for k, part := range parts {
+		parts[k] = strings.Trim(strings.TrimSpace(part), `"'`)
+	}
+	return strings.Join(parts, ".")
 }
 
 // manifestKey returns the dependency key declared on a Cargo.toml line (the part
@@ -515,11 +541,11 @@ func manifestKey(line string) (string, bool) {
 }
 
 // replaceManifestVersion rewrites the version value in a single manifest line to
-// caret, returning the new line and whether a replacement was made. For an
+// req, returning the new line and whether a replacement was made. For an
 // inline table it rewrites the `version = "..."` field; otherwise it rewrites the
 // first quoted string (the plain version form). The key prefix before the first
 // '=' is left untouched.
-func replaceManifestVersion(line, caret string) (string, bool) {
+func replaceManifestVersion(line, req string) (string, bool) {
 	eq := strings.Index(line, "=")
 	if eq < 0 {
 		return line, false
@@ -531,14 +557,14 @@ func replaceManifestVersion(line, caret string) (string, bool) {
 		if loc == nil {
 			return line, false
 		}
-		return prefix + value[:loc[0]] + value[loc[2]:loc[3]] + `"` + caret + `"` + value[loc[1]:], true
+		return prefix + value[:loc[0]] + value[loc[2]:loc[3]] + `"` + req + `"` + value[loc[1]:], true
 	}
 
 	loc := quotedStringRe.FindStringIndex(value)
 	if loc == nil {
 		return line, false
 	}
-	return prefix + value[:loc[0]] + `"` + caret + `"` + value[loc[1]:], true
+	return prefix + value[:loc[0]] + `"` + req + `"` + value[loc[1]:], true
 }
 
 // cargoCompatible reports whether `have` falls in the same Cargo caret-compatible
