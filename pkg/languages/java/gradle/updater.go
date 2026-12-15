@@ -101,7 +101,7 @@ func findKeptFamilies(model *projectModel, deps []languages.Dependency) map[fami
 			continue
 		}
 		module := group + ":" + artifact
-		if _, older := olderThanDeclared(declaredVersions(model, module), dep.Version); older {
+		if olderThanDeclared(declaredVersions(model, module), dep.Version) {
 			kept[familyKey{group, dep.Version}] = module
 		}
 	}
@@ -198,11 +198,9 @@ func (p *updatePlan) applyReplace(ctx context.Context, dep languages.Dependency)
 }
 
 // olderThanDeclared reports whether version is older than the highest of the
-// declared versions, and returns that highest version. Declared values that
-// are not concrete versions are ignored.
-func olderThanDeclared(declared []string, version string) (string, bool) {
-	highest := mavenversion.Highest(plainVersions(declared))
-	return highest, mavenversion.IsDowngrade(highest, version)
+// declared versions. Declared values that are not concrete versions are ignored.
+func olderThanDeclared(declared []string, version string) bool {
+	return mavenversion.IsDowngrade(mavenversion.Highest(plainVersions(declared)), version)
 }
 
 // plainVersions returns versions without any classifier or extension suffix,
@@ -315,7 +313,7 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 	// The definition sites are still routed, and only the ones older than the
 	// request are edited.
 	declared := declaredVersions(p.model, module)
-	_, newer := olderThanDeclared(declared, dep.Version)
+	newer := olderThanDeclared(declared, dep.Version)
 	kept, keptFamily := p.keptFamilies[familyKey{group, dep.Version}]
 	keptFamily = keptFamily && len(declared) == 0
 
