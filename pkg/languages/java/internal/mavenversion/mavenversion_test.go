@@ -196,3 +196,112 @@ func TestIsDowngrade(t *testing.T) {
 		})
 	}
 }
+
+// TestCompareVersions_NestedListAgainstMissing covers versions whose nested
+// list starts with a null item that normalize keeps, because a non-null item
+// follows it. Maven ranks these above the bare release.
+func TestCompareVersions_NestedListAgainstMissing(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"1", "1-0.1"},
+		{"1", "1-ga.1"},
+		{"1", "1-final.2"},
+	} {
+		t.Run(pair[0]+"<"+pair[1], func(t *testing.T) {
+			assertOrdered(t, pair[0], pair[1])
+		})
+	}
+}
+
+func TestIsDowngrade_NestedListAgainstMissing(t *testing.T) {
+	tests := []struct {
+		name               string
+		current, requested string
+		want               bool
+	}{
+		{"1-0.1 is newer than 1", "1-0.1", "1", true},
+		{"1-ga.1 is newer than 1", "1-ga.1", "1", true},
+		{"1-final.2 is newer than 1", "1-final.2", "1", true},
+		{"1 is older than 1-0.1", "1", "1-0.1", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsDowngrade(tt.current, tt.requested); got != tt.want {
+				t.Errorf("IsDowngrade(%q, %q): got = %v, want = %v", tt.current, tt.requested, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAtLeast_NestedListAgainstMissing(t *testing.T) {
+	tests := []struct {
+		name         string
+		actual, want string
+		ok           bool
+	}{
+		{"1 does not reach 1-0.1", "1", "1-0.1", false},
+		{"1 does not reach 1-ga.1", "1", "1-ga.1", false},
+		{"1 does not reach 1-final.2", "1", "1-final.2", false},
+		{"1-0.1 reaches 1", "1-0.1", "1", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := AtLeast(tt.actual, tt.want); got != tt.ok {
+				t.Errorf("AtLeast(%q, %q): got = %v, want = %v", tt.actual, tt.want, got, tt.ok)
+			}
+		})
+	}
+}
+
+// TestDynamicSelectors covers Gradle dynamic versions and Maven's RELEASE and
+// LATEST aliases. None of them names a single version, so they are never
+// compared.
+func TestDynamicSelectors(t *testing.T) {
+	t.Run("IsDowngrade", func(t *testing.T) {
+		tests := []struct {
+			name               string
+			current, requested string
+		}{
+			{"Gradle plus selector requested", "1.5", "1.+"},
+			{"Gradle plus selector current", "1.+", "1.5"},
+			{"Gradle latest.release requested", "1.5", "latest.release"},
+			{"Gradle latest.integration current", "latest.integration", "1.5"},
+			{"Maven RELEASE requested", "2.0.0", "RELEASE"},
+			{"Maven RELEASE current", "RELEASE", "2.0.0"},
+			{"Maven LATEST requested", "2.0.0", "LATEST"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if IsDowngrade(tt.current, tt.requested) {
+					t.Errorf("IsDowngrade(%q, %q) = true, want false", tt.current, tt.requested)
+				}
+			})
+		}
+	})
+
+	t.Run("AtLeast", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			actual, want string
+			ok           bool
+		}{
+			{"concrete actual against plus selector", "1.5", "1.+", false},
+			{"plus selector against concrete want", "1.+", "1.5", false},
+			{"RELEASE against concrete want", "RELEASE", "2.0.0", false},
+			{"same plus selector", "1.+", "1.+", true},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if got := AtLeast(tt.actual, tt.want); got != tt.ok {
+					t.Errorf("AtLeast(%q, %q): got = %v, want = %v", tt.actual, tt.want, got, tt.ok)
+				}
+			})
+		}
+	})
+
+	t.Run("Highest", func(t *testing.T) {
+		got := Highest([]string{"1.5", "1.+", "latest.release", "RELEASE", "LATEST", "1.4"})
+		if want := "1.5"; got != want {
+			t.Errorf("Highest(...): got = %q, want = %q", got, want)
+		}
+	})
+}

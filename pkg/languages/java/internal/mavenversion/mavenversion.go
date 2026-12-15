@@ -57,9 +57,16 @@ func compareVersions(a, b string) int {
 }
 
 // isConcrete reports whether v names one version, rather than nothing, a
-// property reference or a range.
+// property reference, a range or a dynamic selector.
 func isConcrete(v string) bool {
-	return v != "" && !strings.ContainsAny(v, "$[](),")
+	return v != "" && !strings.ContainsAny(v, "$[](),+") && !isDynamicSelector(v)
+}
+
+// isDynamicSelector reports whether v is a Maven or Gradle alias that resolves
+// to a version chosen at build time: RELEASE and LATEST in Maven, and
+// latest.* in Gradle. The match is case-sensitive, as both tools are.
+func isDynamicSelector(v string) bool {
+	return v == "RELEASE" || v == "LATEST" || strings.HasPrefix(v, "latest.")
 }
 
 // itemKind identifies which of the three item shapes an item holds.
@@ -257,10 +264,12 @@ func (it *item) compareString(other *item) int {
 // item by item against another list.
 func (it *item) compareList(other *item) int {
 	if other == nil {
-		if len(it.items) == 0 {
-			return 0
+		for _, sub := range it.items {
+			if result := sub.compare(nil); result != 0 {
+				return result
+			}
 		}
-		return it.items[0].compare(nil)
+		return 0
 	}
 	if other.kind == intKind {
 		return -1
