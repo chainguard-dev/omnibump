@@ -215,14 +215,24 @@ func plainVersions(versions []string) []string {
 	return plain
 }
 
-// skipDowngrade reports whether version is older than what the project
-// declares, and logs the skip when it is.
-func skipDowngrade(ctx context.Context, target string, declared []string, version string) bool {
-	highest, older := olderThanDeclared(declared, version)
-	if older {
-		clog.WarnContextf(ctx, "Skipping %s: requested version %q is older than the declared version %q", target, version, highest)
+// keepsSite reports whether a definition site already holds version or a
+// newer one, so the update leaves it alone. A classifier or extension suffix
+// on the site's value is not part of the version.
+func keepsSite(current, version string) bool {
+	plain, _ := gradlefile.SplitVersionSuffix(current)
+	return mavenversion.AtLeast(plain, version)
+}
+
+// sitesBelow returns the definition sites holding a version older than
+// version. Sites already at or above it are left out.
+func sitesBelow(sites []editSite, version string) []editSite {
+	var below []editSite
+	for _, site := range sites {
+		if !keepsSite(site.value(), version) {
+			below = append(below, site)
+		}
 	}
-	return older
+	return below
 }
 
 // requireVersion records the version requested for a routing target and
@@ -249,33 +259,24 @@ func (p *updatePlan) applyProperties(ctx context.Context) error {
 
 	for _, name := range names {
 		value := p.properties[name]
-		catalogSites := p.model.catalogVersionSites[name]
-		variableSites := p.model.variableSitesFor(name)
-		// The current value is the catalog key's when there is one, matching
-		// the precedence applied below.
-		current := variableValues(variableSites)
-		if len(catalogSites) > 0 {
-			current = catalogSiteValues(catalogSites)
-		}
-		if skipDowngrade(ctx, "property "+name, current, value) {
-			continue
-		}
 		if err := p.requireVersion("property "+name, value); err != nil {
 			return err
 		}
+		catalogSites := toEditSites(p.model.catalogVersionSites[name])
+		variableSites := toEditSites(p.model.variableSitesFor(name))
 		switch {
 		case len(catalogSites) > 0:
 			if len(variableSites) > 0 {
 				clog.WarnContextf(ctx, "Property %s matches both a catalog version key and a variable; updating the catalog key", name)
 			}
-			for _, site := range catalogSites {
+			for _, site := range sitesBelow(catalogSites, value) {
 				if err := site.set(value); err != nil {
 					return fmt.Errorf("failed to update catalog version %s in %s: %w", name, site.path(), err)
 				}
-				clog.InfoContextf(ctx, "Updating catalog version %s from %s to %s in %s", name, site.version.Value, value, site.path())
+				clog.InfoContextf(ctx, "Updating catalog version %s from %s to %s in %s", name, site.value(), value, site.path())
 			}
 		case len(variableSites) > 0:
-			for _, site := range variableSites {
+			for _, site := range sitesBelow(variableSites, value) {
 				if err := site.set(value); err != nil {
 					return fmt.Errorf("failed to update variable %s in %s: %w", name, site.path(), err)
 				}
@@ -289,8 +290,9 @@ func (p *updatePlan) applyProperties(ctx context.Context) error {
 }
 
 // applyDependency routes one dependency update. Every definition site found
-// for the module is updated (catalog entries, declarations, variables they
-// reference); when no site exists at all the module is recorded for the
+// for the module that is older than the request is updated (catalog entries,
+// declarations, variables they reference); when no site exists at all the
+// module is recorded for the
 // managed block as a resolutionStrategy.force pin so the bumped version
 // still applies to transitive-only modules.
 func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependency) error {
@@ -308,17 +310,14 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 		clog.DebugContextf(ctx, "Ignoring scope/type for %s: not applicable to Gradle", module)
 	}
 
-	// A request below what the project declares is skipped whole, including the
-	// force pin, which would otherwise lower the version on every classpath.
+	// The managed force pin is skipped when the project declares a newer
+	// version, because the pin would lower that version on every classpath.
+	// The definition sites are still routed, and only the ones older than the
+	// request are edited.
 	declared := declaredVersions(p.model, module)
-	if skipDowngrade(ctx, "dependency "+module, declared, dep.Version) {
-		return nil
-	}
-	if kept, ok := p.keptFamilies[familyKey{group, dep.Version}]; ok && len(declared) == 0 {
-		clog.WarnContextf(ctx, "Skipping dependency %s: %s in the same group is kept at a newer version than the requested %s",
-			module, kept, dep.Version)
-		return nil
-	}
+	_, newer := olderThanDeclared(declared, dep.Version)
+	kept, keptFamily := p.keptFamilies[familyKey{group, dep.Version}]
+	keptFamily = keptFamily && len(declared) == 0
 
 	catalogHandled, err := p.applyCatalogTier(ctx, module, dep.Version)
 	if err != nil {
@@ -347,13 +346,20 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 	// library("Commons Lang3") display names); those govern versions centrally
 	// already, so skip the force pin rather than emit an invalid rule.
 	if gradlefile.ValidateModule(module) == nil {
-		if err := p.requireVersion("dependency "+module, dep.Version); err != nil {
-			return err
+		switch {
+		case newer:
+			clog.WarnContextf(ctx, "Not pinning %s to %s: the project declares a newer version", module, dep.Version)
+		case keptFamily:
+			clog.WarnContextf(ctx, "Not pinning %s to %s: %s in the same group is kept at a newer version", module, dep.Version, kept)
+		default:
+			if err := p.requireVersion("dependency "+module, dep.Version); err != nil {
+				return err
+			}
+			p.forced[module] = dep.Version
 		}
-		p.forced[module] = dep.Version
 	}
 
-	if !catalogHandled && !declHandled && !ruleHandled {
+	if !catalogHandled && !declHandled && !ruleHandled && !newer && !keptFamily {
 		clog.InfoContextf(ctx, "Dependency %s not declared in any Gradle file: pinning via managed block force", module)
 	}
 	return nil
@@ -383,6 +389,10 @@ func (p *updatePlan) applyCatalogTier(ctx context.Context, module, version strin
 			if err := p.requireVersion("dependency "+module, version); err != nil {
 				return false, err
 			}
+			if keepsSite(library.Version, version) {
+				handled = true
+				continue
+			}
 			if err := site.catalog.SetLibraryVersion(library, version); err != nil {
 				return false, fmt.Errorf("failed to update catalog library %s in %s: %w", library.Alias, site.path(), err)
 			}
@@ -398,6 +408,7 @@ func (p *updatePlan) applyCatalogTier(ctx context.Context, module, version strin
 // editSite is one definition site of a keyed value (catalog version key or
 // version variable) that can be rewritten in place.
 type editSite interface {
+	value() string
 	set(value string) error
 	path() string
 }
@@ -447,6 +458,10 @@ func (p *updatePlan) applyRuleTier(ctx context.Context, module, group, artifact,
 		case rule.Version != "":
 			if err := p.requireVersion("dependency "+module, version); err != nil {
 				return false, err
+			}
+			if keepsSite(rule.Version, version) {
+				handled = true
+				continue
 			}
 			if err := site.build.SetResolutionRuleVersion(rule, version); err != nil {
 				return false, fmt.Errorf("failed to update resolution rule for %s in %s: %w", module, site.build.Path(), err)
@@ -500,7 +515,7 @@ func (p *updatePlan) applyKeyedSites(ctx context.Context, module, kind, key, ver
 	if err := p.requireVersion(kind+" "+key, version); err != nil {
 		return false, err
 	}
-	for _, site := range sites {
+	for _, site := range sitesBelow(sites, version) {
 		if err := site.set(version); err != nil {
 			return false, fmt.Errorf("failed to update %s %s in %s: %w", kind, key, site.path(), err)
 		}
@@ -528,6 +543,10 @@ func (p *updatePlan) applyDeclarationTier(ctx context.Context, module, artifact,
 			if err := p.requireVersion("dependency "+module, version); err != nil {
 				return false, err
 			}
+			if keepsSite(decl.Version, version) {
+				handled = true
+				continue
+			}
 			if err := site.build.SetDependencyVersion(decl, version); err != nil {
 				return false, fmt.Errorf("failed to update %s in %s: %w", module, site.build.Path(), err)
 			}
@@ -539,6 +558,10 @@ func (p *updatePlan) applyDeclarationTier(ctx context.Context, module, artifact,
 	for _, site := range p.model.libraryFnSites[artifact] {
 		if err := p.requireVersion("dependency "+module, version); err != nil {
 			return false, err
+		}
+		if keepsSite(site.decl.Version, version) {
+			handled = true
+			continue
 		}
 		if err := site.build.SetDependencyVersion(site.decl, version); err != nil {
 			return false, fmt.Errorf("failed to update library(%q) in %s: %w", artifact, site.build.Path(), err)

@@ -93,6 +93,10 @@ func (s catalogVersionSite) path() string {
 	return s.settings.Path()
 }
 
+func (s catalogVersionSite) value() string {
+	return s.version.Value
+}
+
 // set queues the version edit at this site.
 func (s catalogVersionSite) set(value string) error {
 	if s.catalog != nil {
@@ -537,25 +541,6 @@ func (m *projectModel) resolveCatalogValue(library gradlefile.CatalogLibrary) st
 		return ""
 	}
 	return library.Version
-}
-
-// catalogSiteValues returns the value at every definition site of a catalog
-// version key.
-func catalogSiteValues(sites []catalogVersionSite) []string {
-	values := make([]string, 0, len(sites))
-	for _, site := range sites {
-		values = append(values, site.version.Value)
-	}
-	return values
-}
-
-// variableValues returns the value at every definition site.
-func variableValues(sites []variableSite) []string {
-	values := make([]string, 0, len(sites))
-	for _, site := range sites {
-		values = append(values, site.value())
-	}
-	return values
 }
 
 // rootBuildFile picks a representative root build script: the build file

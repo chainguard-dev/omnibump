@@ -112,12 +112,14 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
 
 ### Downgrade Prevention
 
-- A requested version older than the highest version the build declares for
-  that module (version catalog, version variable, inline declaration,
-  `library()` entry or resolution rule) is skipped whole with a warning,
-  including the managed `resolutionStrategy.force` pin that would otherwise
-  lower it on every classpath
-- An explicit property older than its current value is skipped the same way
+- Each definition site of a module (version catalog, version variable, inline
+  declaration, `library()` entry or resolution rule) is raised only when it is
+  older than the requested version. A site already at or above the request is
+  left alone, so a module declared at mixed versions keeps its newer sites
+- The managed `resolutionStrategy.force` pin is skipped with a warning when the
+  build declares a newer version of the module, including a pin left by an
+  earlier run, because the pin would lower that version on every classpath
+- An explicit property is applied the same way, site by site
 - A module the build does not declare is force-pinned at the requested
   version, which can still lower a version that would otherwise arrive
   transitively, unless another requested module in the same group at the same

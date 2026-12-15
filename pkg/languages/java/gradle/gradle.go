@@ -209,20 +209,15 @@ func validateDependency(model *projectModel, dep languages.Dependency, kept map[
 		}
 		return fmt.Sprintf("%s: not found in project after update", module)
 	}
-	resolved := make([]string, 0, len(versions))
+	// Every site must hold the request or a newer version: the update leaves
+	// a site above the request alone, so a site below it means the update
+	// did not reach it.
 	for _, v := range versions {
-		if v.version == dep.Version {
-			return ""
+		if !keepsSite(v.version, dep.Version) {
+			return fmt.Sprintf("%s: %s, expected %s", module, v.desc, dep.Version)
 		}
-		resolved = append(resolved, v.version)
 	}
-	// The update skips a request older than what the project declares, so a
-	// newer declared version passes. A classifier kept with the version does
-	// not count against it.
-	if mavenversion.AtLeast(mavenversion.Highest(plainVersions(resolved)), dep.Version) {
-		return ""
-	}
-	return fmt.Sprintf("%s: %s, expected %s", module, versions[0].desc, dep.Version)
+	return ""
 }
 
 // effectiveVersions collects every version the project resolves module to,
@@ -238,12 +233,13 @@ func effectiveVersions(model *projectModel, module, group, artifact string) []ef
 	return versions
 }
 
-// declaredVersions returns the versions the build files declare for module
-// ("group:artifact"), leaving out omnibump's managed force pins and
-// declarations without a version. A module declared nowhere has none.
+// declaredVersions returns the versions the project already sets module
+// ("group:artifact") to: build declarations and their variables, and the
+// managed pins an earlier run left behind. Entries without a version are
+// dropped. A module set nowhere has none.
 func declaredVersions(model *projectModel, module string) []string {
 	group, artifact, _ := strings.Cut(module, ":")
-	sites := declaredSiteVersions(model, module, group, artifact)
+	sites := effectiveVersions(model, module, group, artifact)
 	versions := make([]string, 0, len(sites))
 	for _, site := range sites {
 		if site.version != "" {
