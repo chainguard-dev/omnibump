@@ -158,6 +158,9 @@ func parse(version string) *item {
 			}
 		case c >= '0' && c <= '9':
 			if !isDigit && i > start {
+				if len(list.items) > 0 {
+					startNested()
+				}
 				list.items = append(list.items, newString(version[start:i], true))
 				start = i
 				startNested()
