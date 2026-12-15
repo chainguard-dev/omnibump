@@ -1,3 +1,3 @@
 vendor/**
 .claude/settings.local.json
-omnibump
+/omnibump
