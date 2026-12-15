@@ -6,6 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 package maven
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -291,5 +292,34 @@ func TestPatchProject_MissingDependenciesKeepRequestOrder(t *testing.T) {
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Fatalf("dependencyManagement order (-want, +got):\n%s", diff)
 		}
+	}
+}
+
+// TestMaven_Update_NonVersionPropertyWritten sets a build property that is not
+// a version. Its value is compared for equality only, so the requested value
+// must be written even though it sorts before the current one, and Validate
+// must accept exactly that value.
+func TestMaven_Update_NonVersionPropertyWritten(t *testing.T) {
+	dir := copyTomeePom(t)
+	cfg := &languages.UpdateConfig{
+		RootDir:    dir,
+		Properties: map[string]string{"project.build.sourceEncoding": "ISO-8859-1"},
+	}
+	updateAndValidate(t, cfg)
+	checkProps(t, parsePomIn(t, dir), map[string]string{"project.build.sourceEncoding": "ISO-8859-1"})
+}
+
+// TestMaven_Validate_NonVersionPropertyMismatch checks that an unmodified POM
+// does not pass Validate for a different value of a non-version property. The
+// POM sets UTF-8, so a request for ISO-8859-1 must fail.
+func TestMaven_Validate_NonVersionPropertyMismatch(t *testing.T) {
+	dir := copyTomeePom(t)
+	cfg := &languages.UpdateConfig{
+		RootDir:    dir,
+		Properties: map[string]string{"project.build.sourceEncoding": "ISO-8859-1"},
+	}
+	err := (&Maven{}).Validate(t.Context(), cfg)
+	if !errors.Is(err, ErrPropertyValidationFailed) {
+		t.Fatalf("Validate() error = %v, want ErrPropertyValidationFailed", err)
 	}
 }

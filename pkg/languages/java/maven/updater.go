@@ -420,6 +420,11 @@ func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches [
 // PatchProject applies dependency and property patches to a parsed pom.xml.
 // project is a gopom.Project — a Go struct that mirrors the Maven POM XML
 // schema and can be round-tripped back to XML via project.Marshal().
+//
+// A dependency patch that reads a ${property} is skipped with the property
+// when the POM already sets a newer value, but that skip does not hold back
+// the rest of its family here. Maven.Update resolves property-backed
+// downgrades before it patches the POM, so the hold-back applies there.
 func PatchProject(ctx context.Context, project *gopom.Project, patches []Patch, propertyPatches map[string]string) (*gopom.Project, error) {
 	return patchProject(ctx, project, patches, propertyPatches, nil)
 }
