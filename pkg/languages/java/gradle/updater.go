@@ -346,7 +346,9 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 	if gradlefile.ValidateModule(module) == nil {
 		switch {
 		case newer:
-			clog.WarnContextf(ctx, "Not pinning %s to %s: the project declares a newer version", module, dep.Version)
+			highest := mavenversion.Highest(plainVersions(declared))
+			clog.WarnContextf(ctx, "Pinning %s to %s, the highest version the project declares, instead of %s", module, highest, dep.Version)
+			p.forced[module] = highest
 		case keptFamily:
 			clog.WarnContextf(ctx, "Not pinning %s to %s: %s in the same group is kept at a newer version", module, dep.Version, kept)
 		default:

@@ -26,6 +26,7 @@ func TestGradle_Update_MixedVersionSites(t *testing.T) {
 		version:    "2.24.0",
 		wantCore:   `log4j-core:2.24.0"`,
 		wantLegacy: `log4j-core:2.25.3"`,
+		wantPin:    "2.25.3",
 	}, {
 		name:       "request above both declared versions",
 		version:    "2.25.4",

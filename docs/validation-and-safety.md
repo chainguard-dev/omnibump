@@ -116,9 +116,10 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
   declaration, `library()` entry or resolution rule) is raised only when it is
   older than the requested version. A site already at or above the request is
   left alone, so a module declared at mixed versions keeps its newer sites
-- The managed `resolutionStrategy.force` pin is skipped with a warning when the
-  build declares a newer version of the module, including a pin left by an
-  earlier run, because the pin would lower that version on every classpath
+- When the build declares a newer version of the module, including a pin left by
+  an earlier run, the managed `resolutionStrategy.force` pin is set to the
+  highest declared version instead of the requested one, so no classpath is
+  lowered. The request is still met, and a warning names the version used
 - An explicit property is applied the same way, site by site
 - A module the build does not declare is force-pinned at the requested
   version, which can still lower a version that would otherwise arrive

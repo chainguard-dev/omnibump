@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/chainguard-dev/omnibump/pkg/languages"
+	"github.com/chainguard-dev/omnibump/pkg/languages/java/internal/mavenversion"
 )
 
 // managedPins returns the omnibump-managed force pins in the settings script
@@ -41,32 +42,32 @@ func TestGradle_Update_DowngradeSkipped(t *testing.T) {
 		properties map[string]string
 		// wantContains maps a fixture file to text it must contain afterwards.
 		wantContains map[string][]string
-		// wantNoPin lists modules that must not be force-pinned.
-		wantNoPin []string
+		// wantNoLowerPin lists modules that must not be force-pinned.
+		wantNoLowerPin []string
 	}{{
-		name:         "literal declaration",
-		fixture:      "kayenta-style",
-		deps:         []languages.Dependency{{Name: "com.netflix.kayenta:kayenta-core", Version: "0.9.0"}},
-		wantContains: map[string][]string{"build.gradle": {`"com.netflix.kayenta:kayenta-core:1.0.0"`}},
-		wantNoPin:    []string{"com.netflix.kayenta:kayenta-core"},
+		name:           "literal declaration",
+		fixture:        "kayenta-style",
+		deps:           []languages.Dependency{{Name: "com.netflix.kayenta:kayenta-core", Version: "0.9.0"}},
+		wantContains:   map[string][]string{"build.gradle": {`"com.netflix.kayenta:kayenta-core:1.0.0"`}},
+		wantNoLowerPin: []string{"com.netflix.kayenta:kayenta-core"},
 	}, {
-		name:         "catalog version.ref",
-		fixture:      "opensearch-style",
-		deps:         []languages.Dependency{{Name: "org.apache.logging.log4j:log4j-core", Version: "2.25.1"}},
-		wantContains: map[string][]string{"gradle/libs.versions.toml": {`log4j                   = "2.25.3"`}},
-		wantNoPin:    []string{"org.apache.logging.log4j:log4j-core"},
+		name:           "catalog version.ref",
+		fixture:        "opensearch-style",
+		deps:           []languages.Dependency{{Name: "org.apache.logging.log4j:log4j-core", Version: "2.25.1"}},
+		wantContains:   map[string][]string{"gradle/libs.versions.toml": {`log4j                   = "2.25.3"`}},
+		wantNoLowerPin: []string{"org.apache.logging.log4j:log4j-core"},
 	}, {
-		name:         "catalog inline version",
-		fixture:      "opensearch-style",
-		deps:         []languages.Dependency{{Name: "com.squareup.okio:okio", Version: "3.2.0"}},
-		wantContains: map[string][]string{"gradle/libs.versions.toml": {`version = "3.4.0"`}},
-		wantNoPin:    []string{"com.squareup.okio:okio"},
+		name:           "catalog inline version",
+		fixture:        "opensearch-style",
+		deps:           []languages.Dependency{{Name: "com.squareup.okio:okio", Version: "3.2.0"}},
+		wantContains:   map[string][]string{"gradle/libs.versions.toml": {`version = "3.4.0"`}},
+		wantNoLowerPin: []string{"com.squareup.okio:okio"},
 	}, {
-		name:         "gradle.properties variable",
-		fixture:      "sonarqube-style",
-		deps:         []languages.Dependency{{Name: "io.netty:netty-handler", Version: "4.1.118.Final"}},
-		wantContains: map[string][]string{"gradle.properties": {"nettyVersion=4.1.125.Final"}},
-		wantNoPin:    []string{"io.netty:netty-handler"},
+		name:           "gradle.properties variable",
+		fixture:        "sonarqube-style",
+		deps:           []languages.Dependency{{Name: "io.netty:netty-handler", Version: "4.1.118.Final"}},
+		wantContains:   map[string][]string{"gradle.properties": {"nettyVersion=4.1.125.Final"}},
+		wantNoLowerPin: []string{"io.netty:netty-handler"},
 	}, {
 		name:         "explicit property",
 		fixture:      "sonarqube-style",
@@ -83,7 +84,7 @@ func TestGradle_Update_DowngradeSkipped(t *testing.T) {
 			`log4j                   = "2.25.3"`,
 			`version = "3.9.1"`,
 		}},
-		wantNoPin: []string{"org.apache.logging.log4j:log4j-core"},
+		wantNoLowerPin: []string{"org.apache.logging.log4j:log4j-core"},
 	}}
 
 	for _, tt := range tests {
@@ -103,9 +104,15 @@ func TestGradle_Update_DowngradeSkipped(t *testing.T) {
 				}
 			}
 			pins := managedPins(t, dir)
-			for _, module := range tt.wantNoPin {
-				if version, pinned := pins[module]; pinned {
-					t.Errorf("%s force-pinned to %s, want no pin", module, version)
+			for _, module := range tt.wantNoLowerPin {
+				version, pinned := pins[module]
+				if !pinned {
+					continue
+				}
+				for _, d := range tt.deps {
+					if d.Name == module && !mavenversion.AtLeast(version, d.Version) {
+						t.Errorf("%s force-pinned to %s, below the requested %s", module, version, d.Version)
+					}
 				}
 			}
 		})

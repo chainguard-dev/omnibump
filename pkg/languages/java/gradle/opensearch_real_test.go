@@ -29,7 +29,7 @@ func TestGradle_Update_OpenSearchRealMixedSites(t *testing.T) {
 	if !strings.Contains(hdfs, `okhttp:5.5.1"`) {
 		t.Errorf("test/fixtures/hdfs-fixture/build.gradle should keep okhttp 5.5.1:\n%s", hdfs)
 	}
-	if pin, ok := managedPins(t, dir)[okhttp]; ok {
-		t.Errorf("%s has a managed pin %q, want none when a newer site is declared", okhttp, pin)
+	if pin := managedPins(t, dir)[okhttp]; pin != "5.5.1" {
+		t.Errorf("%s managed pin = %q, want the highest declared version 5.5.1", okhttp, pin)
 	}
 }
