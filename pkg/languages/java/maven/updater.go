@@ -496,6 +496,8 @@ func patchProject(ctx context.Context, project *gopom.Project, patches []Patch, 
 	if project.DependencyManagement != nil {
 		skipped = append(skipped, applyPatchesToDeps(ctx, project.DependencyManagement.Dependencies, patches, missingDeps, propertyPatches)...)
 	}
+	// A property skipped below, as a downgrade, holds back the patches that read it.
+	skipped = append(skipped, heldPropertyPatches(project, patches, propertyPatches)...)
 
 	// Add missing dependencies to DependencyManagement
 	if len(missingDeps) > 0 {
@@ -560,6 +562,46 @@ func patchProject(ctx context.Context, project *gopom.Project, patches []Patch, 
 	}
 
 	return project, nil
+}
+
+// heldPropertyPatches returns the patches that read a property whose requested
+// value is older than the one the POM already sets. The property update is
+// skipped as a downgrade, so these patches count as skipped and their undeclared
+// family is held back with them.
+func heldPropertyPatches(project *gopom.Project, patches []Patch, propertyPatches map[string]string) []Patch {
+	if project.Properties == nil {
+		return nil
+	}
+	sets := []*[]gopom.Dependency{project.Dependencies}
+	if project.DependencyManagement != nil {
+		sets = append(sets, project.DependencyManagement.Dependencies)
+	}
+	var held []Patch
+	for _, deps := range sets {
+		if deps == nil {
+			continue
+		}
+		for _, dep := range *deps {
+			if !isPropertyReference(dep.Version) {
+				continue
+			}
+			name := strings.TrimSuffix(strings.TrimPrefix(dep.Version, "${"), "}")
+			requested, ok := propertyPatches[name]
+			if !ok {
+				continue
+			}
+			current, exists := project.Properties.Entries[name]
+			if !exists || !mavenversion.IsDowngrade(current, requested) {
+				continue
+			}
+			for _, patch := range patches {
+				if patch.Version != "" && depMatchesPatch(dep, patch) {
+					held = append(held, patch)
+				}
+			}
+		}
+	}
+	return held
 }
 
 // keptFamilyMember returns a skipped patch in the same group and at the same
