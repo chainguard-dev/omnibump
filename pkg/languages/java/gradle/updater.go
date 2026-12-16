@@ -348,11 +348,17 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 		case newer:
 			highest := mavenversion.GradleHighest(plainVersions(declared))
 			own := mavenversion.GradleHighest(plainVersions(ownDeclaredVersions(p.model, module)))
-			if own != highest {
-				clog.WarnContextf(ctx, "Not pinning %s: the newest declared version (%s) comes from a group-wide resolution rule, which may not cover this module", module, highest)
-			} else {
+			switch {
+			case own == highest:
 				clog.WarnContextf(ctx, "Pinning %s to %s, the highest version the project declares, instead of %s", module, highest, dep.Version)
 				p.forced[module] = highest
+			case own != "" && !mavenversion.GradleAtLeast(own, dep.Version):
+				// An earlier managed pin below the request would win on every
+				// classpath, so the request replaces it.
+				clog.WarnContextf(ctx, "Pinning %s to %s: an earlier managed pin is %s, below the request, and the newest declared version (%s) comes from a group-wide resolution rule", module, dep.Version, own, highest)
+				p.forced[module] = dep.Version
+			default:
+				clog.WarnContextf(ctx, "Not pinning %s: the newest declared version (%s) comes from a group-wide resolution rule, which may not cover this module", module, highest)
 			}
 		case keptFamily:
 			clog.WarnContextf(ctx, "Not pinning %s to %s: %s in the same group is kept at a newer version", module, dep.Version, kept)

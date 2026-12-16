@@ -50,7 +50,7 @@ func GradleHighest(versions []string) string {
 func compareGradle(a, b string) int {
 	baseA, rankA := splitRank(a)
 	baseB, rankB := splitRank(b)
-	if baseA == baseB && rankA != rankB {
+	if trimZeros(baseA) == trimZeros(baseB) && rankA != rankB {
 		if rankA < rankB {
 			return -1
 		}
@@ -68,11 +68,19 @@ func splitRank(v string) (string, int) {
 	switch word {
 	case "", "final", "ga", "release":
 		return base, 2
-	case "alpha", "a", "beta", "b", "milestone", "m", "rc", "cr", "snapshot":
+	case "rc", "cr", "snapshot":
 		return base, 1
 	default:
 		return base, 0
 	}
+}
+
+// trimZeros drops trailing ".0" parts, so 4.0 and 4.0.0 share a numeric base.
+func trimZeros(base string) string {
+	for strings.HasSuffix(base, ".0") {
+		base = strings.TrimSuffix(base, ".0")
+	}
+	return base
 }
 
 func leadingLetters(s string) string {
