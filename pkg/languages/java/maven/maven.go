@@ -236,6 +236,10 @@ func (m *Maven) Update(ctx context.Context, cfg *languages.UpdateConfig) error {
 
 	// Resolve each property to the POM file where it is actually defined.
 	for propName, propValue := range cfg.Properties {
+		if current, ok := currentPropertyValue(ctx, parsed, pomPath, cfg.RootDir, propName); ok && mavenversion.IsDowngrade(current, propValue) {
+			clog.WarnContextf(ctx, "Skipping property %s: requested version %s is older than %s already set", propName, propValue, current)
+			continue
+		}
 		propertyPomPath, err := resolvePropertyPomPath(ctx, pomPath, propName, cfg.RootDir)
 		if err != nil {
 			return fmt.Errorf("failed to resolve file where property %s is set: %w", propName, err)
@@ -370,7 +374,7 @@ func (m *Maven) Validate(ctx context.Context, cfg *languages.UpdateConfig) error
 	for propName, expectedValue := range cfg.Properties {
 		if properties != nil {
 			if actualValue, exists := properties.Entries[propName]; exists {
-				if !mavenversion.AtLeast(actualValue, expectedValue) {
+				if !mavenversion.AtLeast(followProperty(properties.Entries, actualValue), expectedValue) {
 					return fmt.Errorf("%w: property %s has value %s, expected %s", ErrPropertyValidationFailed, propName, actualValue, expectedValue)
 				}
 				continue
@@ -381,6 +385,23 @@ func (m *Maven) Validate(ctx context.Context, cfg *languages.UpdateConfig) error
 
 	log.Infof("Validation completed successfully")
 	return nil
+}
+
+// followProperty returns the value a property resolves to within entries,
+// following ${...} references. A reference that cannot be followed, or that
+// loops, is returned unchanged.
+func followProperty(entries map[string]string, value string) string {
+	seen := make(map[string]struct{})
+	for isPropertyReference(value) {
+		name := strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}")
+		next, ok := entries[name]
+		if _, loop := seen[name]; loop || !ok {
+			return value
+		}
+		seen[name] = struct{}{}
+		value = next
+	}
+	return value
 }
 
 // applyPrecedenceRules filters dependencies based on precedence rules:
