@@ -366,7 +366,7 @@ func validateProperty(model *projectModel, name, expected string) string {
 // a downgrade.
 func propertyValueSatisfies(value, expected string) bool {
 	plain, _ := gradlefile.SplitVersionSuffix(value)
-	return value == expected || mavenversion.AtLeast(plain, expected)
+	return value == expected || mavenversion.GradleAtLeast(plain, expected)
 }
 
 // findBuildFiles finds all Gradle files that can contain dependency versions:

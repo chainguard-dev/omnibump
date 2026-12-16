@@ -200,7 +200,7 @@ func (p *updatePlan) applyReplace(ctx context.Context, dep languages.Dependency)
 // olderThanDeclared reports whether version is older than the highest of the
 // declared versions. Declared values that are not concrete versions are ignored.
 func olderThanDeclared(declared []string, version string) bool {
-	return mavenversion.IsDowngrade(mavenversion.Highest(plainVersions(declared)), version)
+	return mavenversion.GradleIsDowngrade(mavenversion.GradleHighest(plainVersions(declared)), version)
 }
 
 // plainVersions returns versions without any classifier or extension suffix,
@@ -218,7 +218,7 @@ func plainVersions(versions []string) []string {
 // on the site's value is not part of the version.
 func keepsSite(current, version string) bool {
 	plain, _ := gradlefile.SplitVersionSuffix(current)
-	return mavenversion.AtLeast(plain, version)
+	return mavenversion.GradleAtLeast(plain, version)
 }
 
 // sitesBelow returns the definition sites holding a version older than
@@ -346,7 +346,7 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 	if gradlefile.ValidateModule(module) == nil {
 		switch {
 		case newer:
-			highest := mavenversion.Highest(plainVersions(declared))
+			highest := mavenversion.GradleHighest(plainVersions(declared))
 			clog.WarnContextf(ctx, "Pinning %s to %s, the highest version the project declares, instead of %s", module, highest, dep.Version)
 			p.forced[module] = highest
 		case keptFamily:
