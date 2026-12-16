@@ -119,7 +119,10 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
 - When the build declares a newer version of the module, including a pin left by
   an earlier run, the managed `resolutionStrategy.force` pin is set to the
   highest declared version instead of the requested one, so no classpath is
-  lowered. The request is still met, and a warning names the version used
+  lowered. The request is still met, and a warning names the version used.
+  When the highest declared version is in a newer major line, the whole build
+  moves to that major, including sites that asked for an older one. A fix that
+  is only available in the newer major therefore upgrades every site
 - An explicit property is applied the same way, site by site
 - A module the build does not declare is force-pinned at the requested
   version, which can still lower a version that would otherwise arrive
