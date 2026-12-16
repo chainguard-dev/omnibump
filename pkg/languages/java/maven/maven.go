@@ -199,10 +199,21 @@ func (m *Maven) Update(ctx context.Context, cfg *languages.UpdateConfig) error {
 
 	// Apply precedence: properties take precedence over direct dependency patches
 	// If a dependency uses a property that's being updated, skip the direct patch
+	// A property set below the value the POM already has is not a precedence
+	// case: its readers keep their patches, so dependencyPropertyUpdates can
+	// hold back their family when the property is skipped.
+	precedenceProps := make(map[string]string, len(cfg.Properties))
+	parsed := map[string]*gopom.Project{}
+	for name, value := range cfg.Properties {
+		if current, ok := currentPropertyValue(ctx, parsed, pomPath, cfg.RootDir, name); ok && mavenversion.IsDowngrade(current, value) {
+			continue
+		}
+		precedenceProps[name] = value
+	}
 	var patches []Patch
 	var err error
-	if len(cfg.Properties) > 0 {
-		patches, err = applyPrecedenceRules(ctx, pomPath, deps, cfg.Properties)
+	if len(precedenceProps) > 0 {
+		patches, err = applyPrecedenceRules(ctx, pomPath, deps, precedenceProps)
 		if err != nil {
 			return fmt.Errorf("failed to apply precedence rules: %w", err)
 		}

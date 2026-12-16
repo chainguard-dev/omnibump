@@ -222,6 +222,11 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 						return nil, nil, nil, fmt.Errorf("%w: dependency %s:%s requests %s but property %s is explicitly set to %s",
 							ErrVersionConflict, patch.GroupID, patch.ArtifactID, patch.Version, propertyName, explicitValue)
 					}
+					// The explicit value is skipped later when it is a downgrade. Its
+					// readers are held back here, so their family is not split.
+					if current, ok := currentPropertyValue(ctx, parsed, pomPath, rootDir, propertyName); ok && mavenversion.IsDowngrade(current, explicitValue) {
+						skipped = append(skipped, patch)
+					}
 					continue
 				}
 				// A versionless entry only sets scope; it must not write an
@@ -261,7 +266,7 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 				// Recorded before the downgrade check so a conflicting request for
 				// the same property is still an error.
 				propertyValues[propertyName] = patch.Version
-				if current, ok := propertyValueIn(parsed, propertyPomPath, propertyName); ok && mavenversion.IsDowngrade(current, patch.Version) {
+				if current, ok := currentPropertyValue(ctx, parsed, pomPath, rootDir, propertyName); ok && mavenversion.IsDowngrade(current, patch.Version) {
 					clog.WarnContextf(ctx, "Skipping %s:%s: requested version %s is older than %s set by property %s",
 						patch.GroupID, patch.ArtifactID, patch.Version, current, propertyName)
 					skippedProperties[propertyName] = struct{}{}
@@ -306,6 +311,29 @@ func propertyValueIn(parsed map[string]*gopom.Project, pomPath, property string)
 	}
 	value, ok := project.Properties.Entries[property]
 	return value, ok
+}
+
+// currentPropertyValue returns the value property has in the POM that sets it,
+// following ${...} references to other properties, which can be set in a
+// parent POM. It is false when the property is unset, a reference cannot be
+// followed, or a reference loops.
+func currentPropertyValue(ctx context.Context, parsed map[string]*gopom.Project, pomPath, rootDir, property string) (string, bool) {
+	seen := make(map[string]struct{})
+	for {
+		if _, loop := seen[property]; loop {
+			return "", false
+		}
+		seen[property] = struct{}{}
+		setIn, err := resolvePropertyPomPath(ctx, pomPath, property, rootDir)
+		if err != nil {
+			return "", false
+		}
+		value, ok := propertyValueIn(parsed, setIn, property)
+		if !ok || !isPropertyReference(value) {
+			return value, ok
+		}
+		property = strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}")
+	}
 }
 
 // UpdatePom updates a POM file with the given patches and properties.
