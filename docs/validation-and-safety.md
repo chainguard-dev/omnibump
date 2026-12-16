@@ -105,7 +105,13 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
 - A requested version older than the one the POM already sets is skipped with
   a warning, never an error. This covers literal `<version>` elements,
   `${property}` versions (including properties defined in a parent POM) and
-  explicit property updates
+  explicit property updates. Only values that start with a digit are compared
+  as versions. Other explicit values, such as `skipTests` or `sourceEncoding`,
+  are written as requested and must match exactly in Validate
+- A numeric build setting from `--props` never goes down: a request for
+  `maven.compiler.release` 17 against a POM that sets 21 is skipped with a
+  warning, and Validate passes, so `--fail-on-unapplied-pins` does not report
+  the skip
 - Versions are ordered the way Maven orders them, so `2.0.61.Final` equals
   `2.0.61`, `6.1.0-RC1` comes before `6.1.0`, and `33.4.8-jre` before
   `33.7.2-jre`

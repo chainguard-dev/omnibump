@@ -401,6 +401,10 @@ func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches [
 		return nil
 	}
 	var skipped []Patch
+	// applied records the patches written to at least one entry, so a patch
+	// that updated one entry is not reported as skipped because another entry
+	// is newer.
+	applied := make(map[Patch]struct{})
 	for i, dep := range *deps {
 		clog.DebugContextf(ctx, "Checking dependency: %s:%s @ %s", dep.GroupID, dep.ArtifactID, dep.Version)
 		for _, patch := range patches {
@@ -426,6 +430,7 @@ func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches [
 					clog.InfoContextf(ctx, "Patching %s:%s via property %s to %s (property already updated)",
 						patch.GroupID, patch.ArtifactID, dep.Version, propertyPatches[propName])
 				}
+				applied[patch] = struct{}{}
 				delete(missingDeps, patch)
 				continue
 			}
@@ -439,10 +444,17 @@ func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches [
 			clog.InfoContextf(ctx, "Patching %s:%s from %s to %s (scope: %s)",
 				patch.GroupID, patch.ArtifactID, dep.Version, patch.Version, patch.Scope)
 			(*deps)[i].Version = patch.Version
+			applied[patch] = struct{}{}
 			delete(missingDeps, patch)
 		}
 	}
-	return skipped
+	var held []Patch
+	for _, patch := range skipped {
+		if _, ok := applied[patch]; !ok {
+			held = append(held, patch)
+		}
+	}
+	return held
 }
 
 // PatchProject applies dependency and property patches to a parsed pom.xml.
