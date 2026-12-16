@@ -462,9 +462,8 @@ func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches [
 // schema and can be round-tripped back to XML via project.Marshal().
 //
 // A dependency patch that reads a ${property} is skipped with the property
-// when the POM already sets a newer value, but that skip does not hold back
-// the rest of its family here. Maven.Update resolves property-backed
-// downgrades before it patches the POM, so the hold-back applies there.
+// when the POM already sets a newer value, and the rest of its family is held
+// back as well.
 func PatchProject(ctx context.Context, project *gopom.Project, patches []Patch, propertyPatches map[string]string) (*gopom.Project, error) {
 	return patchProject(ctx, project, patches, propertyPatches, nil)
 }
