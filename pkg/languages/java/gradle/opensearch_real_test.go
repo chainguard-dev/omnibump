@@ -11,7 +11,8 @@ import (
 // TestGradle_Update_OpenSearchRealMixedSites runs against verbatim OpenSearch
 // build files (see testdata/opensearch-real/README.md). okhttp is declared at
 // 4.11.0 in telemetry-otel and 5.5.1 in hdfs-fixture, so a 4.12.0 request
-// raises only the older site and needs no managed pin.
+// raises only the older site. The managed pin is set to 5.5.1, the highest
+// declared version, so the plugin's classpath moves to okhttp 5.
 func TestGradle_Update_OpenSearchRealMixedSites(t *testing.T) {
 	const okhttp = "com.squareup.okhttp3:okhttp"
 	dir := copyFixture(t, "opensearch-real")

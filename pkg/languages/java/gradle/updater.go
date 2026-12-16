@@ -308,10 +308,10 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 		clog.DebugContextf(ctx, "Ignoring scope/type for %s: not applicable to Gradle", module)
 	}
 
-	// The managed force pin is skipped when the project declares a newer
-	// version, because the pin would lower that version on every classpath.
-	// The definition sites are still routed, and only the ones older than the
-	// request are edited.
+	// When the project declares a newer version, the managed force pin is set to
+	// the highest declared version so no declared site is lowered; see the
+	// newer case below. The definition sites are still routed, and only the
+	// ones older than the request are edited.
 	declared := declaredVersions(p.model, module)
 	newer := olderThanDeclared(declared, dep.Version)
 	kept, keptFamily := p.keptFamilies[familyKey{group, dep.Version}]

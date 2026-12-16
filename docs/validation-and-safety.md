@@ -118,8 +118,10 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
   left alone, so a module declared at mixed versions keeps its newer sites
 - When the build declares a newer version of the module, including a pin left by
   an earlier run, the managed `resolutionStrategy.force` pin is set to the
-  highest declared version instead of the requested one, so no classpath is
-  lowered. The request is still met, and a warning names the version used.
+  highest declared version instead of the requested one, so no declared site is
+  lowered. The request is still met, and a warning names the version used. A
+  version that arrives through another dependency is not declared and can still
+  be lowered by the pin.
   When the highest declared version is in a newer major line, the whole build
   moves to that major, including sites that asked for an older one. A fix that
   is only available in the newer major therefore upgrades every site
