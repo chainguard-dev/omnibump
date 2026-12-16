@@ -85,7 +85,8 @@ func (f *PropertiesFile) Keys() []string {
 
 // Set queues an in-place rewrite of key's value. Only the value segment of
 // the line is replaced; separator style and surrounding content are
-// preserved. All occurrences of the key are updated.
+// preserved, and so is a classifier or extension kept in the value
+// ("2.0.61.Final:linux-x86_64"). All occurrences of the key are updated.
 func (f *PropertiesFile) Set(key, value string) error {
 	if err := ValidateVersion(value); err != nil {
 		return err
@@ -96,7 +97,8 @@ func (f *PropertiesFile) Set(key, value string) error {
 			continue
 		}
 		found = true
-		if err := f.buf.add(e.valueSpan, value); err != nil {
+		_, suffix := SplitVersionSuffix(e.Value)
+		if err := f.buf.add(e.valueSpan, value+suffix); err != nil {
 			return err
 		}
 	}
