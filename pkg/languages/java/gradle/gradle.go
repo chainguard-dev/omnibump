@@ -187,6 +187,10 @@ func (g *Gradle) Validate(ctx context.Context, cfg *languages.UpdateConfig) erro
 type effectiveVersion struct {
 	version string
 	desc    string
+	// groupWide marks a version set by a resolution rule that matches a whole
+	// group. Such a rule can exclude some of the group's modules, so its version
+	// does not show what the module itself resolves to.
+	groupWide bool
 }
 
 // validateDependency verifies that at least one mechanism resolves the
@@ -229,6 +233,19 @@ func effectiveVersions(model *projectModel, module, group, artifact string) []ef
 			version: version,
 			desc:    fmt.Sprintf("pinned to version %s", version),
 		})
+	}
+	return versions
+}
+
+// ownDeclaredVersions returns the versions declaredVersions reports, without
+// the ones set by group-wide resolution rules.
+func ownDeclaredVersions(model *projectModel, module string) []string {
+	group, artifact, _ := strings.Cut(module, ":")
+	var versions []string
+	for _, site := range effectiveVersions(model, module, group, artifact) {
+		if site.version != "" && !site.groupWide {
+			versions = append(versions, site.version)
+		}
 	}
 	return versions
 }
@@ -295,16 +312,21 @@ func declaredSiteVersions(model *projectModel, module, group, artifact string) [
 		case rule.CatalogKey != "":
 			for _, keySite := range model.catalogVersionSites[rule.CatalogKey] {
 				versions = append(versions, effectiveVersion{
-					version: keySite.version.Value,
-					desc:    fmt.Sprintf("catalog key %s has version %s", rule.CatalogKey, keySite.version.Value),
+					version:   keySite.version.Value,
+					desc:      fmt.Sprintf("catalog key %s has version %s", rule.CatalogKey, keySite.version.Value),
+					groupWide: rule.Artifact == "",
 				})
 			}
 		case rule.VarRef != "":
-			versions = append(versions, variableEffectiveVersions(model, rule.VarRef, site.build)...)
+			for _, v := range variableEffectiveVersions(model, rule.VarRef, site.build) {
+				v.groupWide = rule.Artifact == ""
+				versions = append(versions, v)
+			}
 		case rule.Version != "":
 			versions = append(versions, effectiveVersion{
-				version: rule.Version,
-				desc:    fmt.Sprintf("resolution rule has version %s", rule.Version),
+				version:   rule.Version,
+				desc:      fmt.Sprintf("resolution rule has version %s", rule.Version),
+				groupWide: rule.Artifact == "",
 			})
 		}
 	}
