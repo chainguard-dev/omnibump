@@ -16,6 +16,7 @@ import (
 
 	"github.com/chainguard-dev/clog"
 	"github.com/chainguard-dev/gopom"
+	"github.com/chainguard-dev/omnibump/pkg/languages/java/internal/mavenversion"
 	"github.com/chainguard-dev/omnibump/pkg/pathutil"
 	"github.com/ghodss/yaml"
 )
@@ -181,6 +182,9 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 	// Multiple dependencies can share one property; all requested values must agree.
 	propertyValues := make(map[string]string)
 	var propertyUpdates []pomPropertyUpdate
+	// parsed caches the POMs read to compare property values, starting with
+	// the one already parsed above.
+	parsed := map[string]*gopom.Project{pomPath: project}
 
 	// Check both regular dependencies and dependencyManagement entries.
 	dependencySets := []*[]gopom.Dependency{project.Dependencies}
@@ -236,9 +240,16 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 				if err != nil {
 					return nil, nil, fmt.Errorf("failed to resolve file where property %s is set: %w", propertyName, err)
 				}
+				// Recorded before the downgrade check so a conflicting request for
+				// the same property is still an error.
+				propertyValues[propertyName] = patch.Version
+				if current, ok := currentPropertyValue(ctx, parsed, pomPath, rootDir, propertyName); ok && mavenversion.IsDowngrade(current, patch.Version) {
+					clog.WarnContextf(ctx, "Skipping %s:%s: requested version %s is older than %s set by property %s",
+						patch.GroupID, patch.ArtifactID, patch.Version, current, propertyName)
+					continue
+				}
 				clog.InfoContextf(ctx, "Patching %s:%s via property %s in %s to %s",
 					patch.GroupID, patch.ArtifactID, dep.Version, propertyPomPath, patch.Version)
-				propertyValues[propertyName] = patch.Version
 				propertyUpdates = append(propertyUpdates, pomPropertyUpdate{
 					pomFile:       propertyPomPath,
 					propertyName:  propertyName,
@@ -256,6 +267,48 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 		}
 	}
 	return remainingPatches, propertyUpdates, nil
+}
+
+// propertyValueIn returns the value the POM at pomPath sets for property,
+// parsing each POM at most once through parsed. It is false when the POM
+// cannot be read or does not set the property.
+func propertyValueIn(parsed map[string]*gopom.Project, pomPath, property string) (string, bool) {
+	project, ok := parsed[pomPath]
+	if !ok {
+		var err error
+		if project, err = ParsePom(pomPath); err != nil {
+			return "", false
+		}
+		parsed[pomPath] = project
+	}
+	if project.Properties == nil {
+		return "", false
+	}
+	value, ok := project.Properties.Entries[property]
+	return value, ok
+}
+
+// currentPropertyValue returns the value property has in the POM that sets it,
+// following ${...} references to other properties, which can be set in a
+// parent POM. It is false when the property is unset, a reference cannot be
+// followed, or a reference loops.
+func currentPropertyValue(ctx context.Context, parsed map[string]*gopom.Project, pomPath, rootDir, property string) (string, bool) {
+	seen := make(map[string]struct{})
+	for {
+		if _, loop := seen[property]; loop {
+			return "", false
+		}
+		seen[property] = struct{}{}
+		setIn, err := resolvePropertyPomPath(ctx, pomPath, property, rootDir)
+		if err != nil {
+			return "", false
+		}
+		value, ok := propertyValueIn(parsed, setIn, property)
+		if !ok || !isPropertyReference(value) {
+			return value, ok
+		}
+		property = strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}")
+	}
 }
 
 // UpdatePom updates a POM file with the given patches and properties.
@@ -338,6 +391,12 @@ func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches [
 			if patch.Version == "" {
 				clog.InfoContextf(ctx, "Found %s:%s — patch has no version, preserving existing version %s",
 					patch.GroupID, patch.ArtifactID, dep.Version)
+				delete(missingDeps, patch)
+				continue
+			}
+			if mavenversion.IsDowngrade(dep.Version, patch.Version) {
+				clog.WarnContextf(ctx, "Skipping %s:%s: requested version %s is older than %s already set",
+					patch.GroupID, patch.ArtifactID, patch.Version, dep.Version)
 				delete(missingDeps, patch)
 				continue
 			}
