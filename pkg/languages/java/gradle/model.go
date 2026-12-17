@@ -93,6 +93,10 @@ func (s catalogVersionSite) path() string {
 	return s.settings.Path()
 }
 
+func (s catalogVersionSite) value() string {
+	return s.version.Value
+}
+
 // set queues the version edit at this site.
 func (s catalogVersionSite) set(value string) error {
 	if s.catalog != nil {

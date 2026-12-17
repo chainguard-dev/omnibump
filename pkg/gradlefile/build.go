@@ -213,6 +213,16 @@ func (f *BuildFile) SetVariable(v VarDef, value string) error {
 	return f.buf.add(v.valueSpan, value)
 }
 
+// SplitVersionSuffix splits a version token into the version and whatever
+// follows it in a coordinate: a ":classifier", an "@extension", or both, as
+// in "2.0.61.Final:linux-x86_64@jar". The suffix is "" for a plain version.
+func SplitVersionSuffix(token string) (version, suffix string) {
+	if i := strings.IndexAny(token, ":@"); i >= 0 {
+		return token[:i], token[i:]
+	}
+	return token, ""
+}
+
 // scanDependencies finds all dependency declarations in the script.
 func (f *BuildFile) scanDependencies() {
 	content := f.buf.original
