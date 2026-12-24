@@ -26,12 +26,12 @@ func (ma *MavenAnalyzer) AnalyzeRemote(ctx context.Context, files map[string][]b
 	}
 
 	result := &analyzer.AnalysisResult{
-		Language:        "java",
+		Language:        languageName,
 		Dependencies:    make(map[string]*analyzer.DependencyInfo),
 		Properties:      make(map[string]string),
 		PropertySources: make(map[string]string),
 		PropertyUsage:   make(map[string]int),
-		Metadata:        map[string]any{"buildTool": mavenToolName},
+		Metadata:        map[string]any{buildToolKey: mavenToolName},
 	}
 
 	// Process files in deterministic order so results are reproducible.
@@ -80,12 +80,12 @@ func (ma *MavenAnalyzer) AnalyzeRemote(ctx context.Context, files map[string][]b
 	}
 
 	return &analyzer.RemoteAnalysisResult{
-		Language: "java",
+		Language: languageName,
 		FileAnalyses: []analyzer.FileAnalysis{{
 			FilePath: "pom.xml",
 			Analysis: result,
 		}},
-		Metadata: map[string]any{"buildTool": mavenToolName},
+		Metadata: map[string]any{buildToolKey: mavenToolName},
 	}, nil
 }
 

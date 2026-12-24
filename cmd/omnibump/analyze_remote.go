@@ -493,7 +493,7 @@ func outputRemoteText(result *analyzer.RemoteAnalysisResult, strategies map[stri
 
 func outputRemoteJSON(result *analyzer.RemoteAnalysisResult, strategies map[string]*analyzer.Strategy) error {
 	output := map[string]any{
-		"analysis": result,
+		analysisKey: result,
 	}
 	if len(strategies) > 0 {
 		output["strategies"] = strategies
@@ -509,7 +509,7 @@ func outputRemoteJSON(result *analyzer.RemoteAnalysisResult, strategies map[stri
 
 func outputRemoteYAML(result *analyzer.RemoteAnalysisResult, strategies map[string]*analyzer.Strategy) error {
 	output := map[string]any{
-		"analysis": result,
+		analysisKey: result,
 	}
 	if len(strategies) > 0 {
 		output["strategies"] = strategies
