@@ -110,6 +110,30 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
 
 ## Gradle Validation
 
+### Downgrade Prevention
+
+- Each definition site of a module (version catalog, version variable, inline
+  declaration, `library()` entry or resolution rule) is raised only when it is
+  older than the requested version. A site already at or above the request is
+  left alone, so a module declared at mixed versions keeps its newer sites
+- When the build declares a newer version of the module, including a pin left by
+  an earlier run, the managed `resolutionStrategy.force` pin is set to the
+  highest declared version instead of the requested one, so no declared site is
+  lowered. The request is still met, and a warning names the version used. A
+  version that arrives through another dependency is not declared and can still
+  be lowered by the pin.
+  When the highest declared version is in a newer major line, the whole build
+  moves to that major, including sites that asked for an older one. A fix that
+  is only available in the newer major therefore upgrades every site
+- A module the build does not declare is force-pinned at the requested version,
+  which can still lower a version that would otherwise arrive transitively
+- A group-wide resolution rule can set a version for modules it excludes, and
+  its version is not known to match each module. When the newest declared
+  version comes only from such a rule, no managed pin is written and a warning
+  names the rule, unless an earlier managed pin sits below the request; that pin
+  is then set to the request. Validate still accepts the rule's version, so a
+  module the rule excludes can resolve below the request without an error
+
 ### Format Detection
 
 - Automatically handles both Groovy DSL and Kotlin DSL

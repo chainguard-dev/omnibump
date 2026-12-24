@@ -185,6 +185,10 @@ func (g *Gradle) Validate(ctx context.Context, cfg *languages.UpdateConfig) erro
 type effectiveVersion struct {
 	version string
 	desc    string
+	// groupWide marks a version set by a resolution rule that matches a whole
+	// group. Such a rule can exclude some of the group's modules, so its version
+	// does not show what the module itself resolves to.
+	groupWide bool
 }
 
 // validateDependency verifies that at least one mechanism resolves the
@@ -203,17 +207,63 @@ func validateDependency(model *projectModel, dep languages.Dependency) string {
 	if len(versions) == 0 {
 		return fmt.Sprintf("%s: not found in project after update", module)
 	}
+	// Every site must hold the request or a newer version: the update leaves
+	// a site above the request alone, so a site below it means the update
+	// did not reach it.
 	for _, v := range versions {
-		if v.version == dep.Version {
-			return ""
+		if !keepsSite(v.version, dep.Version) {
+			return fmt.Sprintf("%s: %s, expected %s", module, v.desc, dep.Version)
 		}
 	}
-	return fmt.Sprintf("%s: %s, expected %s", module, versions[0].desc, dep.Version)
+	return ""
 }
 
 // effectiveVersions collects every version the project resolves module to,
 // across catalogs, declarations, referenced variables and force blocks.
 func effectiveVersions(model *projectModel, module, group, artifact string) []effectiveVersion {
+	versions := declaredSiteVersions(model, module, group, artifact)
+	for _, version := range model.pinnedSites[module] {
+		versions = append(versions, effectiveVersion{
+			version: version,
+			desc:    fmt.Sprintf("pinned to version %s", version),
+		})
+	}
+	return versions
+}
+
+// ownDeclaredVersions returns the versions declaredVersions reports, without
+// the ones set by group-wide resolution rules.
+func ownDeclaredVersions(model *projectModel, module string) []string {
+	group, artifact, _ := strings.Cut(module, ":")
+	var versions []string
+	for _, site := range effectiveVersions(model, module, group, artifact) {
+		if site.version != "" && !site.groupWide {
+			versions = append(versions, site.version)
+		}
+	}
+	return versions
+}
+
+// declaredVersions returns the versions the project already sets module
+// ("group:artifact") to: build declarations and their variables, and the
+// managed pins an earlier run left behind. Entries without a version are
+// dropped. A module set nowhere has none.
+func declaredVersions(model *projectModel, module string) []string {
+	group, artifact, _ := strings.Cut(module, ":")
+	sites := effectiveVersions(model, module, group, artifact)
+	versions := make([]string, 0, len(sites))
+	for _, site := range sites {
+		if site.version != "" {
+			versions = append(versions, site.version)
+		}
+	}
+	return versions
+}
+
+// declaredSiteVersions collects the versions the build files declare for
+// module across catalogs, declarations, library() entries, resolution rules
+// and the variables they reference.
+func declaredSiteVersions(model *projectModel, module, group, artifact string) []effectiveVersion {
 	var versions []effectiveVersion
 
 	for _, site := range model.catalogLibrarySites[module] {
@@ -256,24 +306,23 @@ func effectiveVersions(model *projectModel, module, group, artifact string) []ef
 		case rule.CatalogKey != "":
 			for _, keySite := range model.catalogVersionSites[rule.CatalogKey] {
 				versions = append(versions, effectiveVersion{
-					version: keySite.version.Value,
-					desc:    fmt.Sprintf("catalog key %s has version %s", rule.CatalogKey, keySite.version.Value),
+					version:   keySite.version.Value,
+					desc:      fmt.Sprintf("catalog key %s has version %s", rule.CatalogKey, keySite.version.Value),
+					groupWide: rule.Artifact == "",
 				})
 			}
 		case rule.VarRef != "":
-			versions = append(versions, variableEffectiveVersions(model, rule.VarRef, site.build)...)
+			for _, v := range variableEffectiveVersions(model, rule.VarRef, site.build) {
+				v.groupWide = rule.Artifact == ""
+				versions = append(versions, v)
+			}
 		case rule.Version != "":
 			versions = append(versions, effectiveVersion{
-				version: rule.Version,
-				desc:    fmt.Sprintf("resolution rule has version %s", rule.Version),
+				version:   rule.Version,
+				desc:      fmt.Sprintf("resolution rule has version %s", rule.Version),
+				groupWide: rule.Artifact == "",
 			})
 		}
-	}
-	for _, version := range model.pinnedSites[module] {
-		versions = append(versions, effectiveVersion{
-			version: version,
-			desc:    fmt.Sprintf("pinned to version %s", version),
-		})
 	}
 	return versions
 }

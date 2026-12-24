@@ -1,0 +1,12 @@
+rootProject.name = 'pinned'
+include 'core'
+
+// omnibump:resolutionStrategy:begin
+gradle.beforeProject { project ->
+    project.configurations.configureEach { configuration ->
+        if (configuration.name ==~ /.*([Cc]ompileClasspath|[Rr]untimeClasspath)/) {
+            configuration.resolutionStrategy.force 'com.fasterxml.jackson.core:jackson-core:2.25.4'
+        }
+    }
+}
+// omnibump:resolutionStrategy:end
