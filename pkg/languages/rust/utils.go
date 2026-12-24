@@ -456,7 +456,7 @@ func newRequirement(oldReq, minVersion string) string {
 // [workspace.dependencies] table of the root Cargo.toml at path, or "" when the
 // crate is absent or declares no version.
 func workspaceDependencyRequirement(path, name string) (string, error) {
-	data, err := os.ReadFile(filepath.Clean(path)) //nolint:gosec // path is the workspace-root Cargo.toml resolved from cargo metadata
+	data, err := os.ReadFile(filepath.Clean(path)) // #nosec G304 G703 - path is the workspace-root Cargo.toml resolved from cargo metadata
 	if err != nil {
 		return "", fmt.Errorf("reading %s: %w", path, err)
 	}
@@ -507,7 +507,7 @@ var quotedStringRe = regexp.MustCompile(`"[^"]*"`)
 // cannot manage the [workspace.dependencies] table, so this scoped,
 // section-anchored edit is used for workspace-inherited deps.
 func bumpWorkspaceDependency(cargoTomlPath, name, req string) error {
-	data, err := os.ReadFile(filepath.Clean(cargoTomlPath)) //nolint:gosec // cargoTomlPath is the workspace-root Cargo.toml resolved from cargo metadata
+	data, err := os.ReadFile(filepath.Clean(cargoTomlPath)) // #nosec G304 G703 - cargoTomlPath is the workspace-root Cargo.toml resolved from cargo metadata
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", cargoTomlPath, err)
 	}
