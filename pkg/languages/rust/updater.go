@@ -630,7 +630,8 @@ func pinLockedDependency(ctx context.Context, cargoRoot string, t target, floor 
 // pin, so the crate is moved to the newest release in the same caret line (e.g.
 // rand 0.9.0 -> 0.9.5 for a request of rand@0.9.3). Only the target is touched; any
 // curated sibling crates are advanced separately by refreshFamilies (see
-// families.go).
+// families.go). If the advance leaves the crate below the floor, it is pinned to
+// the floor precisely (see pinToFloor).
 func landFloor(ctx context.Context, cargoRoot string, t target) error {
 	log := clog.FromContext(ctx)
 
@@ -655,10 +656,48 @@ func landFloor(ctx context.Context, cargoRoot string, t target) error {
 	if err != nil {
 		return err
 	}
-	if inLine := inLineVersion(t.version, after); inLine == "" || !satisfiesFloor([]string{inLine}, t.version) {
+	inLine := inLineVersion(t.version, after)
+	if inLine != "" && !satisfiesFloor([]string{inLine}, t.version) {
+		if after, err = pinToFloor(ctx, cargoRoot, t, inLine); err != nil {
+			return err
+		}
+		inLine = inLineVersion(t.version, after)
+	}
+	if inLine == "" || !satisfiesFloor([]string{inLine}, t.version) {
 		log.Warnf("%s is at %s after the floor advance but >= %s was requested", t.name, joinVersions(after), t.version)
 	}
 	return nil
+}
+
+// pinToFloor pins the @version target precisely to its floor after the floor
+// advance left it at `now`, below that floor, and returns the versions then
+// locked.
+//
+// The advance is a plain `cargo update --package`, which keeps the first
+// resolution cargo finds. That can sit below the floor even though the floor
+// resolves:
+//   - the crate tops a family whose members pin each other exactly (serde,
+//     serde_core, serde_derive) and another dependent keeps a member at its old
+//     version, which only the old version of the crate accepts;
+//   - an MSRV-aware resolver prefers a release older than the one a boundary pin
+//     had already landed, and moves the crate back down.
+//
+// A precise pin leaves cargo no such choice. A pin cargo refuses is not fatal: as
+// before, the caller warns that the floor was not reached.
+func pinToFloor(ctx context.Context, cargoRoot string, t target, now string) ([]string, error) {
+	log := clog.FromContext(ctx)
+
+	floor, err := revdep.ParseVersion(t.version)
+	if err != nil {
+		return []string{now}, nil //nolint:nilerr // a floor that is not SemVer names no version to pin; the caller warns
+	}
+
+	spec := t.name + "@" + now
+	log.Infof("%s is at %s after the floor advance; pinning %s precisely to %s", t.name, now, spec, floor)
+	if err := runCargoUpdate(ctx, cargoRoot, []string{spec}, "--precise", floor.String()); err != nil {
+		log.Warnf("could not pin %s to %s (%v)", spec, floor, err)
+	}
+	return presentVersions(ctx, cargoRoot, t.name)
 }
 
 // cargoAdd rewrites the version requirement of an existing direct dependency in a
