@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/chainguard-dev/clog"
@@ -52,6 +53,13 @@ type prerequisite struct {
 	from  string // the locked version that fails req
 	to    string // the lowest published version in from's SemVer line that satisfies req
 	req   string
+	// heldBy is the requirement the other crate's locked version places on this
+	// one, when that requirement rules `to` out (the locked serde 1.0.228 requires
+	// serde_core =1.0.228). No lock can hold such a prerequisite at `to` next to the
+	// other crate's locked version, so it cannot be raised first: it moves in the
+	// other crate's own `cargo update` instead (see landPrerequisites). Empty when
+	// the locked version accepts `to`.
+	heldBy string
 }
 
 // spec returns the precise "name@from=to" target that lands the prerequisite at
@@ -78,6 +86,13 @@ func (p prerequisite) spec() string {
 // AND a locked version shares the requirement's SemVer line: cargo can lock only
 // one version per compatible line, so that instance must move. A requirement on a
 // line that is not locked is added alongside by cargo and needs nothing here.
+//
+// A prerequisite that the target's locked version does not accept at its new
+// version is reported with heldBy set. Crate families released in lockstep pin
+// each other exactly (serde requires serde_core "=" its own version, which
+// requires serde_derive the same way), so the locked serde rules out any other
+// serde_core. Such a prerequisite cannot be raised before the target; the caller
+// lets it move with the target instead.
 func findPrerequisites(ctx context.Context, fetch indexFetch, locked []CargoPackage, name, from, to string) ([]prerequisite, error) {
 	target, err := revdep.ParseVersion(to)
 	if err != nil {
@@ -91,13 +106,7 @@ func findPrerequisites(ctx context.Context, fetch indexFetch, locked []CargoPack
 		}
 		return nil, fmt.Errorf("reading index entry for %s: %w", name, err)
 	}
-	var record *revdep.IndexVersion
-	for i := range versions {
-		if v, perr := revdep.ParseVersion(versions[i].Vers); perr == nil && v.Compare(target) == 0 {
-			record = &versions[i]
-			break
-		}
-	}
+	record := indexRecord(versions, target)
 	if record == nil {
 		return nil, nil
 	}
@@ -107,51 +116,30 @@ func findPrerequisites(ctx context.Context, fetch indexFetch, locked []CargoPack
 	// unknown, so optional dependencies are treated as active: raising one that is
 	// not needed is harmless, while skipping one that is needed fails the update.
 	active, fromLocked := activeDependencies(locked, name, from)
+	groups := requirementGroups(record, func(dep revdep.IndexDep) bool {
+		return dep.Optional && fromLocked && !active[dep.CrateName()]
+	})
 
-	// Group the requirements per local dependency name: a dependency can be listed
-	// more than once (as a normal and a build dependency, or under several
-	// [target.'cfg(..)'] tables), and the locked version must satisfy all of them.
-	// A rename (`bytes_05 = { package = "bytes", ... }`) is its own locked instance,
-	// usually on another SemVer line, so it is a separate group, as in
-	// revdep.MinVersionRequiring.
-	type reqGroup struct {
-		crate string
-		reqs  []revdep.Requirement
-		text  []string
-	}
-	var order []string
-	groups := map[string]*reqGroup{}
-	for _, dep := range record.Deps {
-		if dep.Kind == "dev" {
-			continue
+	// What the target's locked version requires of the dependencies its lock entry
+	// lists, to tell which prerequisites it holds in place. A version that is not
+	// locked holds nothing.
+	var held []*reqGroup
+	if fromVer, perr := revdep.ParseVersion(from); perr == nil && fromLocked {
+		if fromRecord := indexRecord(versions, fromVer); fromRecord != nil {
+			held = requirementGroups(fromRecord, func(dep revdep.IndexDep) bool {
+				return !active[dep.CrateName()]
+			})
 		}
-		crate := dep.CrateName()
-		if !active[crate] && dep.Optional && fromLocked {
-			continue
-		}
-		req, rerr := revdep.ParseRequirement(dep.Req)
-		if rerr != nil {
-			continue
-		}
-		g, ok := groups[dep.Name]
-		if !ok {
-			g = &reqGroup{crate: crate}
-			groups[dep.Name] = g
-			order = append(order, dep.Name)
-		}
-		g.reqs = append(g.reqs, req)
-		g.text = append(g.text, dep.Req)
 	}
 
 	var out []prerequisite
-	for _, key := range order {
-		g := groups[key]
+	for _, g := range groups {
 		crate := g.crate
 		present := lockedVersionsOf(locked, crate)
 		if len(present) == 0 || anyMatches(g.reqs, present) {
 			continue
 		}
-		joined := strings.Join(g.text, ", ")
+		joined := g.String()
 
 		// Raise the locked instance in the requirements' line to the lowest
 		// published version that satisfies all of them.
@@ -169,9 +157,96 @@ func findPrerequisites(ctx context.Context, fetch indexFetch, locked []CargoPack
 			// instance is already at or above it.
 			continue
 		}
-		out = append(out, prerequisite{crate: crate, from: cur, to: minVer, req: joined})
+		out = append(out, prerequisite{
+			crate:  crate,
+			from:   cur,
+			to:     minVer,
+			req:    joined,
+			heldBy: heldRequirement(held, crate, cur, minVer),
+		})
 	}
 	return out, nil
+}
+
+// indexRecord returns the index record of the published version equal to v, or
+// nil when there is none.
+func indexRecord(versions []revdep.IndexVersion, v revdep.Version) *revdep.IndexVersion {
+	for i := range versions {
+		if iv, err := revdep.ParseVersion(versions[i].Vers); err == nil && iv.Compare(v) == 0 {
+			return &versions[i]
+		}
+	}
+	return nil
+}
+
+// reqGroup is every requirement one published version of a crate places on one
+// of its dependencies.
+type reqGroup struct {
+	crate string
+	reqs  []revdep.Requirement
+	text  []string
+}
+
+// String renders the group's requirements as the index writes them.
+func (g *reqGroup) String() string {
+	return strings.Join(g.text, ", ")
+}
+
+// requirementGroups returns the requirements a published version places on its
+// normal and build dependencies, grouped per local dependency name in index
+// order; skip leaves a dependency out. Dev-dependencies and requirements that
+// cannot be parsed are always left out.
+//
+// The grouping is per local name because a dependency can be listed more than
+// once (as a normal and a build dependency, or under several [target.'cfg(..)']
+// tables), and the locked version must satisfy all of those. A rename
+// (`bytes_05 = { package = "bytes", ... }`) is its own locked instance, usually
+// on another SemVer line, so it is a separate group, as in
+// revdep.MinVersionRequiring.
+func requirementGroups(record *revdep.IndexVersion, skip func(revdep.IndexDep) bool) []*reqGroup {
+	var out []*reqGroup
+	byName := map[string]*reqGroup{}
+	for _, dep := range record.Deps {
+		if dep.Kind == "dev" || skip(dep) {
+			continue
+		}
+		req, err := revdep.ParseRequirement(dep.Req)
+		if err != nil {
+			continue
+		}
+		g, ok := byName[dep.Name]
+		if !ok {
+			g = &reqGroup{crate: dep.CrateName()}
+			byName[dep.Name] = g
+			out = append(out, g)
+		}
+		g.reqs = append(g.reqs, req)
+		g.text = append(g.text, dep.Req)
+	}
+	return out
+}
+
+// heldRequirement returns the requirement, among groups (those of a crate's
+// locked version), that holds the instance of crate locked at cur below `to`: one
+// that cur satisfies and `to` does not. It returns "" when there is none.
+//
+// A group that cur does not satisfy governs another locked instance of the crate
+// (a rename on another SemVer line) and holds nothing here.
+func heldRequirement(groups []*reqGroup, crate, cur, to string) string {
+	curVer, err := revdep.ParseVersion(cur)
+	if err != nil {
+		return ""
+	}
+	toVer, err := revdep.ParseVersion(to)
+	if err != nil {
+		return ""
+	}
+	for _, g := range groups {
+		if g.crate == crate && matchesAll(g.reqs, curVer) && !matchesAll(g.reqs, toVer) {
+			return g.String()
+		}
+	}
+	return ""
 }
 
 // activeDependencies returns the dependency names listed by the lock entry for
@@ -267,9 +342,14 @@ func withVisiting(ctx context.Context, name string) context.Context {
 // `to` but that is held below it by the lock (typically by an exact `=` pin in a
 // manifest), before name itself is landed. Each prerequisite is landed through the
 // same reverse-dependency path, so its own pins are widened and its own
-// prerequisites are raised first. It reports whether any prerequisite was landed
-// (so the caller re-reads the lock) and whether any of those upgrades was
-// SemVer-breaking.
+// prerequisites are raised first.
+//
+// A prerequisite that name's locked version rules out at its new version (heldBy)
+// is the exception: it cannot be landed while name stays where it is, so it is
+// only prepared (see prepareHeldPrerequisite) and left to move with name.
+//
+// It reports whether the project changed (so the caller re-reads the lock) and
+// whether any of the upgrades was SemVer-breaking.
 func landPrerequisites(ctx context.Context, cargoRoot, name, from, to string) (landed, broke bool, err error) {
 	log := clog.FromContext(ctx)
 	if from == "" || from == to {
@@ -291,6 +371,17 @@ func landPrerequisites(ctx context.Context, cargoRoot, name, from, to string) (l
 			log.Warnf("%s %s requires %s %s, but %s is already being upgraded; not raising it again", name, to, p.crate, p.req, p.crate)
 			continue
 		}
+		if p.heldBy != "" {
+			log.Infof("%s %s requires %s %s, which the locked %s %s rules out (%s); %s will move together with %s",
+				name, to, p.crate, p.req, name, from, p.heldBy, p.crate, name)
+			changed, b, err := prepareHeldPrerequisite(ctx, cargoRoot, p)
+			if err != nil {
+				return false, false, fmt.Errorf("preparing %s %s to move with %s %s: %w", p.crate, p.to, name, to, err)
+			}
+			landed = landed || changed
+			broke = broke || b
+			continue
+		}
 		log.Infof("%s %s requires %s %s; raising %s from %s to %s first", name, to, p.crate, p.req, p.crate, p.from, p.to)
 		b, err := upgradeReverseDependencies(ctx, cargoRoot, p.spec())
 		if err != nil {
@@ -300,6 +391,92 @@ func landPrerequisites(ctx context.Context, cargoRoot, name, from, to string) (l
 		broke = broke || b
 	}
 	return landed, broke, nil
+}
+
+// prepareHeldPrerequisite clears the way for a prerequisite that cannot be landed
+// before the crate that requires it, because that crate's locked version rules
+// the new version out (see prerequisite.heldBy). The two move in one resolution:
+// `cargo update --package` unlocks the named crate and everything it depends on,
+// so landing the dependent moves the prerequisite with it. (The reverse cannot
+// work: updating the prerequisite alone leaves the dependent locked, and its
+// requirement fails.)
+//
+// That update still fails when something outside it holds the prerequisite back,
+// so this handles what the usual reverse-dependency path would have:
+//   - the prerequisite's own prerequisites are raised first (or, where it holds
+//     them the same way, prepared in turn: serde -> serde_core -> serde_derive);
+//   - a workspace manifest requirement that rules the new version out is widened.
+//
+// It reports whether the project changed and whether any upgrade it made was
+// SemVer-breaking.
+func prepareHeldPrerequisite(ctx context.Context, cargoRoot string, p prerequisite) (changed, broke bool, err error) {
+	landed, broke, err := landPrerequisites(ctx, cargoRoot, p.crate, p.from, p.to)
+	if err != nil {
+		return false, false, err
+	}
+	widened, err := widenManifestRequirements(ctx, cargoRoot, p.crate, p.to)
+	if err != nil {
+		return false, false, err
+	}
+	return landed || widened, broke, nil
+}
+
+// widenManifestRequirements rewrites every workspace manifest requirement on
+// crate that rules version out, so that a later `cargo update` can move the crate
+// there. Each requirement keeps its style (see applyDirectEdit): an exact pin
+// stays exact, on the new version. It reports whether any manifest was edited.
+//
+// A requirement that cannot be read (a git or path dependency has none) is left
+// alone: only one known to exclude the version is rewritten.
+func widenManifestRequirements(ctx context.Context, cargoRoot, crate, version string) (bool, error) {
+	sections, workspaceRoot, err := manifestSections(ctx, cargoRoot, crate)
+	if err != nil {
+		return false, err
+	}
+
+	var members []string
+	seen := map[string]bool{}
+	for _, sec := range sections {
+		req := sec.req
+		if sec.inherited {
+			req, err = workspaceDependencyRequirement(filepath.Join(workspaceRoot, "Cargo.toml"), crate)
+			if err != nil {
+				return false, err
+			}
+		}
+		if seen[sec.member] || !requirementExcludes(req, version) {
+			continue
+		}
+		seen[sec.member] = true
+		members = append(members, sec.member)
+	}
+
+	rootFloors := map[string]string{}
+	for _, member := range members {
+		edit := revdep.DirectEdit{Member: member, Dependency: crate, MinVersion: version}
+		if _, err := applyDirectEdit(ctx, cargoRoot, edit, rootFloors); err != nil {
+			return false, err
+		}
+	}
+	return len(members) > 0, nil
+}
+
+// requirementExcludes reports whether the manifest requirement req is known to
+// rule version out. Unlike !requirementAllows, an empty or unparsable requirement
+// (or version) is not known to, so it reports false.
+func requirementExcludes(req, version string) bool {
+	if req == "" {
+		return false
+	}
+	r, err := revdep.ParseRequirement(req)
+	if err != nil {
+		return false
+	}
+	v, err := revdep.ParseVersion(version)
+	if err != nil {
+		return false
+	}
+	return !r.Matches(v)
 }
 
 // preparedTarget is the state upgradeReverseDependencies plans against, after the

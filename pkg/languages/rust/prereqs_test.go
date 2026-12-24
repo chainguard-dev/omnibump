@@ -197,6 +197,194 @@ func Test_findPrerequisites(t *testing.T) {
 	}
 }
 
+// Test_findPrerequisites_heldByLockedVersion covers omnibump#273: a prerequisite
+// that the target's locked version rules out at its new version is reported as
+// held, so the caller lets it move with the target instead of raising it first.
+func Test_findPrerequisites_heldByLockedVersion(t *testing.T) {
+	registry := func(name, version string, deps ...string) CargoPackage {
+		return CargoPackage{Name: name, Version: version, Source: "registry", Dependencies: deps}
+	}
+	// serde, serde_core and serde_derive are released together and pin each other
+	// exactly. 1.0.229 is yanked, as on crates.io.
+	family := map[string][]revdep.IndexVersion{
+		"serde": {
+			{Name: "serde", Vers: "1.0.228", Deps: []revdep.IndexDep{
+				{Name: "serde_core", Req: "=1.0.228"},
+				{Name: "serde_derive", Req: "^1", Optional: true},
+			}},
+			{Name: "serde", Vers: "1.0.229", Yanked: true, Deps: []revdep.IndexDep{
+				{Name: "serde_core", Req: "=1.0.229"},
+				{Name: "serde_derive", Req: "^1", Optional: true},
+			}},
+			{Name: "serde", Vers: "1.0.230", Deps: []revdep.IndexDep{
+				{Name: "serde_core", Req: "=1.0.230"},
+				{Name: "serde_derive", Req: "^1", Optional: true},
+			}},
+		},
+		"serde_core": {
+			{Name: "serde_core", Vers: "1.0.228", Deps: []revdep.IndexDep{{Name: "serde_derive", Req: "=1.0.228"}}},
+			{Name: "serde_core", Vers: "1.0.229", Yanked: true, Deps: []revdep.IndexDep{{Name: "serde_derive", Req: "=1.0.229"}}},
+			{Name: "serde_core", Vers: "1.0.230", Deps: []revdep.IndexDep{{Name: "serde_derive", Req: "=1.0.230"}}},
+		},
+		"serde_derive": {
+			{Name: "serde_derive", Vers: "1.0.228"},
+			{Name: "serde_derive", Vers: "1.0.229", Yanked: true},
+			{Name: "serde_derive", Vers: "1.0.230"},
+		},
+	}
+	familyLock := []CargoPackage{
+		registry("serde", "1.0.228", "serde_core@1.0.228", "serde_derive@1.0.228"),
+		registry("serde_core", "1.0.228", "serde_derive@1.0.228"),
+		registry("serde_derive", "1.0.228"),
+	}
+	with := func(base map[string][]revdep.IndexVersion, name string, versions ...revdep.IndexVersion) map[string][]revdep.IndexVersion {
+		out := map[string][]revdep.IndexVersion{name: versions}
+		for k, v := range base {
+			out[k] = v
+		}
+		return out
+	}
+	depVersions := []revdep.IndexVersion{
+		{Name: "dep", Vers: "1.2.0"},
+		{Name: "dep", Vers: "1.4.0"},
+		{Name: "dep", Vers: "1.5.0"},
+		{Name: "dep", Vers: "1.6.0"},
+	}
+
+	tests := []struct {
+		name     string
+		index    map[string][]revdep.IndexVersion
+		locked   []CargoPackage
+		crate    string
+		from, to string
+		want     []prerequisite
+	}{
+		{
+			name:   "exact pin on the top of a family holds the next member",
+			index:  family,
+			locked: familyLock,
+			crate:  "serde", from: "1.0.228", to: "1.0.230",
+			want: []prerequisite{{crate: "serde_core", from: "1.0.228", to: "1.0.230", req: "=1.0.230", heldBy: "=1.0.228"}},
+		},
+		{
+			name:   "exact pin further down the family holds the last member",
+			index:  family,
+			locked: familyLock,
+			crate:  "serde_core", from: "1.0.228", to: "1.0.230",
+			want: []prerequisite{{crate: "serde_derive", from: "1.0.228", to: "1.0.230", req: "=1.0.230", heldBy: "=1.0.228"}},
+		},
+		{
+			// The crate that brings the family in accepts the new version at its
+			// locked version, so the family's top is raised first as usual.
+			name: "caret requirement of the locked version does not hold",
+			index: with(family, "smithy",
+				revdep.IndexVersion{Name: "smithy", Vers: "1.9.0", Deps: []revdep.IndexDep{{Name: "serde", Req: "^1.0.228"}}},
+				revdep.IndexVersion{Name: "smithy", Vers: "1.10.0", Deps: []revdep.IndexDep{{Name: "serde", Req: "^1.0.229"}}},
+			),
+			locked: append([]CargoPackage{registry("smithy", "1.9.0", "serde@1.0.228")}, familyLock...),
+			crate:  "smithy", from: "1.9.0", to: "1.10.0",
+			want: []prerequisite{{crate: "serde", from: "1.0.228", to: "1.0.230", req: "^1.0.229"}},
+		},
+		{
+			// Not only "=": any requirement of the locked version that excludes the
+			// new version holds the dependency (here an upper bound).
+			name: "upper bound of the locked version holds",
+			index: map[string][]revdep.IndexVersion{
+				"app": {
+					{Name: "app", Vers: "1.0.0", Deps: []revdep.IndexDep{{Name: "dep", Req: ">=1.2, <1.5"}}},
+					{Name: "app", Vers: "1.1.0", Deps: []revdep.IndexDep{{Name: "dep", Req: "^1.5"}}},
+				},
+				"dep": depVersions,
+			},
+			locked: []CargoPackage{registry("app", "1.0.0", "dep@1.4.0"), registry("dep", "1.4.0")},
+			crate:  "app", from: "1.0.0", to: "1.1.0",
+			want: []prerequisite{{crate: "dep", from: "1.4.0", to: "1.5.0", req: "^1.5", heldBy: ">=1.2, <1.5"}},
+		},
+		{
+			// The locked version's exact pin is behind a feature that is off: its
+			// lock entry does not list the dependency, so it holds nothing.
+			name: "inactive optional requirement of the locked version does not hold",
+			index: map[string][]revdep.IndexVersion{
+				"app": {
+					{Name: "app", Vers: "1.0.0", Deps: []revdep.IndexDep{{Name: "dep", Req: "=1.4.0", Optional: true}}},
+					{Name: "app", Vers: "1.1.0", Deps: []revdep.IndexDep{{Name: "dep", Req: "^1.5"}}},
+				},
+				"dep": depVersions,
+			},
+			locked: []CargoPackage{registry("app", "1.0.0"), registry("dep", "1.4.0")},
+			crate:  "app", from: "1.0.0", to: "1.1.0",
+			want: []prerequisite{{crate: "dep", from: "1.4.0", to: "1.5.0", req: "^1.5"}},
+		},
+		{
+			// An earlier edit re-resolved the lock and the "from" version is gone, so
+			// nothing is known to hold the dependency.
+			name: "version that is no longer locked does not hold",
+			index: map[string][]revdep.IndexVersion{
+				"app": {
+					{Name: "app", Vers: "1.0.0", Deps: []revdep.IndexDep{{Name: "dep", Req: "=1.4.0"}}},
+					{Name: "app", Vers: "1.1.0", Deps: []revdep.IndexDep{{Name: "dep", Req: "^1.5"}}},
+				},
+				"dep": depVersions,
+			},
+			locked: []CargoPackage{registry("app", "1.0.5", "dep@1.4.0"), registry("dep", "1.4.0")},
+			crate:  "app", from: "1.0.0", to: "1.1.0",
+			want: []prerequisite{{crate: "dep", from: "1.4.0", to: "1.5.0", req: "^1.5"}},
+		},
+		{
+			// The locked version pins a renamed copy of the crate on another SemVer
+			// line. That pin governs the other locked instance, not the one raised.
+			name: "exact pin on a renamed instance of another line does not hold",
+			index: map[string][]revdep.IndexVersion{
+				"app": {
+					{Name: "app", Vers: "1.0.0", Deps: []revdep.IndexDep{
+						{Name: "dep", Req: "^1.2"},
+						{Name: "dep_02", Package: "dep", Req: "=0.2.0"},
+					}},
+					{Name: "app", Vers: "1.1.0", Deps: []revdep.IndexDep{
+						{Name: "dep", Req: "^1.5"},
+						{Name: "dep_02", Package: "dep", Req: "=0.2.0"},
+					}},
+				},
+				"dep": append([]revdep.IndexVersion{{Name: "dep", Vers: "0.2.0"}}, depVersions...),
+			},
+			locked: []CargoPackage{
+				registry("app", "1.0.0", "dep@0.2.0", "dep@1.4.0"),
+				registry("dep", "0.2.0"),
+				registry("dep", "1.4.0"),
+			},
+			crate: "app", from: "1.0.0", to: "1.1.0",
+			want: []prerequisite{{crate: "dep", from: "1.4.0", to: "1.5.0", req: "^1.5"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := findPrerequisites(context.Background(), stubIndex(tt.index), tt.locked, tt.crate, tt.from, tt.to)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func Test_requirementExcludes(t *testing.T) {
+	tests := []struct {
+		req, version string
+		want         bool
+	}{
+		{"=1.0.228", "1.0.230", true},
+		{"=1.0.228", "1.0.228", false},
+		{"1", "1.0.230", false},
+		{"~1.0.228", "1.1.0", true},
+		{">=1.2, <1.5", "1.5.0", true},
+		// Not known to exclude: nothing to read, or nothing that parses.
+		{"", "1.0.230", false},
+		{"not a requirement", "1.0.230", false},
+		{"=1.0.228", "not a version", false},
+	}
+	for _, tt := range tests {
+		require.Equal(t, tt.want, requirementExcludes(tt.req, tt.version), "requirementExcludes(%q, %q)", tt.req, tt.version)
+	}
+}
+
 func Test_prerequisiteSpec(t *testing.T) {
 	p := prerequisite{crate: "regex-syntax", from: "0.8.11", to: "0.8.12"}
 	tg := parseTarget(p.spec())
@@ -262,6 +450,328 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 	require.NoError(t, err)
 	require.False(t, landed, "a prerequisite already in progress must not be raised again")
 	require.False(t, broke)
+}
+
+// serdeFamilyIndex serves index records shaped like the serde family: serde pins
+// serde_core exactly, and serde_core pins serde_derive exactly.
+func serdeFamilyIndex(t *testing.T) {
+	t.Helper()
+	records := map[string]string{
+		"/se/rd/serde": `{"name":"serde","vers":"1.0.228","deps":[{"name":"serde_core","req":"=1.0.228","kind":"normal","optional":false},{"name":"serde_derive","req":"^1","kind":"normal","optional":true}],"yanked":false}
+{"name":"serde","vers":"1.0.230","deps":[{"name":"serde_core","req":"=1.0.230","kind":"normal","optional":false},{"name":"serde_derive","req":"^1","kind":"normal","optional":true}],"yanked":false}
+`,
+		"/se/rd/serde_core": `{"name":"serde_core","vers":"1.0.228","deps":[{"name":"serde_derive","req":"=1.0.228","kind":"normal","optional":false,"target":"cfg(any())"}],"yanked":false}
+{"name":"serde_core","vers":"1.0.230","deps":[{"name":"serde_derive","req":"=1.0.230","kind":"normal","optional":false,"target":"cfg(any())"}],"yanked":false}
+`,
+		"/se/rd/serde_derive": `{"name":"serde_derive","vers":"1.0.228","deps":[],"yanked":false}
+{"name":"serde_derive","vers":"1.0.230","deps":[],"yanked":false}
+`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := records[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	orig := cratesIndexBaseURL
+	cratesIndexBaseURL = srv.URL
+	t.Cleanup(func() { cratesIndexBaseURL = orig })
+}
+
+// serdeFamilyLock is a Cargo.lock holding the serde family at 1.0.228 under the
+// given local crate.
+func serdeFamilyLock(local string) string {
+	return `version = 4
+
+[[package]]
+name = "` + local + `"
+version = "0.1.0"
+dependencies = ["serde", "serde_derive"]
+
+[[package]]
+name = "serde"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["serde_core", "serde_derive"]
+
+[[package]]
+name = "serde_core"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["serde_derive"]
+
+[[package]]
+name = "serde_derive"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+`
+}
+
+// Test_landPrerequisites_heldMovesWithTarget checks omnibump#273 without the
+// registry: the members of a family that pin each other exactly are not raised
+// ahead of the crate that requires them (cargo cannot move serde_derive while the
+// locked serde_core pins it), so no `cargo update` runs for them. Landing one
+// would need the crates.io registry, which the stub lock cannot reach, so a
+// passing run also shows none was attempted. The only cargo call is the offline
+// `cargo metadata --no-deps` that lists the workspace manifests.
+func Test_landPrerequisites_heldMovesWithTarget(t *testing.T) {
+	t.Run("nothing else holds the family", func(t *testing.T) {
+		serdeFamilyIndex(t)
+		root := t.TempDir()
+		const manifest = `[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_derive = "1"
+`
+		writeFile(t, filepath.Join(root, "Cargo.toml"), manifest)
+		writeFile(t, filepath.Join(root, "src", "lib.rs"), "")
+		writeFile(t, filepath.Join(root, "Cargo.lock"), serdeFamilyLock("demo"))
+
+		landed, broke, err := landPrerequisites(withIndexClient(context.Background()), root, "serde", "1.0.228", "1.0.230")
+		require.NoError(t, err)
+		require.False(t, landed, "the family moves with serde; nothing is landed ahead of it")
+		require.False(t, broke)
+
+		got, err := os.ReadFile(filepath.Join(root, "Cargo.toml"))
+		require.NoError(t, err)
+		require.Equal(t, manifest, string(got), "a requirement that already allows the new version is left alone")
+		lock, err := os.ReadFile(filepath.Join(root, "Cargo.lock"))
+		require.NoError(t, err)
+		require.Equal(t, serdeFamilyLock("demo"), string(lock))
+	})
+
+	// A manifest pin on a held member would make serde's own update fail, and
+	// nothing else would widen it: the member is not raised through the usual
+	// reverse-dependency path. The pin is workspace-inherited so the edit is a
+	// plain rewrite of the root manifest (no `cargo add`).
+	t.Run("a manifest pin on a held member is widened", func(t *testing.T) {
+		serdeFamilyIndex(t)
+		root := t.TempDir()
+		writeFile(t, filepath.Join(root, "Cargo.toml"), `[workspace]
+members = ["member"]
+resolver = "2"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+# Pinned exactly; review every update.
+serde_derive = "=1.0.228"
+`)
+		writeFile(t, filepath.Join(root, "member", "Cargo.toml"), `[package]
+name = "member"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { workspace = true }
+serde_derive = { workspace = true }
+`)
+		writeFile(t, filepath.Join(root, "member", "src", "lib.rs"), "")
+		writeFile(t, filepath.Join(root, "Cargo.lock"), serdeFamilyLock("member"))
+
+		landed, broke, err := landPrerequisites(withIndexClient(context.Background()), root, "serde", "1.0.228", "1.0.230")
+		require.NoError(t, err)
+		require.True(t, landed, "the manifest changed, so the caller must re-read the project")
+		require.False(t, broke)
+
+		got, err := os.ReadFile(filepath.Join(root, "Cargo.toml"))
+		require.NoError(t, err)
+		require.Contains(t, string(got), `serde_derive = "=1.0.230"`, "the exact pin stays exact, on the version serde 1.0.230 needs")
+		require.Contains(t, string(got), `serde = { version = "1", features = ["derive"] }`)
+		require.Contains(t, string(got), "# Pinned exactly; review every update.")
+	})
+}
+
+// Dependency tables for scaffoldSerdeFamily. Both bring in serde_spanned, a second
+// dependent of serde_core.
+const (
+	// serdeDirectDeps uses serde directly, with its derive macros.
+	serdeDirectDeps = `serde = { version = "1", features = ["derive"] }
+serde_spanned = { version = "1", features = ["serde"] }
+`
+	// serdeTransitiveDeps reaches serde only through serde_urlencoded.
+	serdeTransitiveDeps = `serde_urlencoded = "0.7"
+serde_spanned = { version = "1", features = ["serde"] }
+`
+)
+
+// scaffoldSerdeFamily writes a crate with the given [dependencies] table, locked
+// at old releases: serde, serde_core and serde_derive at 1.0.221 (each pins the
+// next exactly) and serde_spanned at 1.0.1, the last release that accepts
+// serde_core 1.0.221 (1.0.2 requires ^1.0.225). Needs network access.
+func scaffoldSerdeFamily(t *testing.T, dependencies string) string {
+	t.Helper()
+	ctx := context.Background()
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "Cargo.toml"), `[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+`+dependencies)
+	writeFile(t, filepath.Join(root, "src", "lib.rs"), "")
+	generateLockfile(t, root)
+	require.NoError(t, runCargoUpdate(ctx, root, []string{"serde_spanned"}, "--precise", "1.0.1"))
+	require.NoError(t, runCargoUpdate(ctx, root, []string{"serde"}, "--precise", "1.0.221"))
+
+	base, err := GetCurrentPackages(ctx, root)
+	require.NoError(t, err)
+	for _, crate := range []string{"serde", "serde_core", "serde_derive"} {
+		require.Equal(t, "1.0.221", lockedVersion(base, crate), "fixture: %s", crate)
+	}
+	require.Equal(t, "1.0.1", lockedVersion(base, "serde_spanned"), "fixture: serde_spanned")
+	return root
+}
+
+// Test_LockstepFamilyMovesTogether is an end-to-end check of omnibump#273. serde,
+// serde_core and serde_derive pin each other exactly, so cargo can only move them
+// in one update, started from the top of the family. Raising serde_derive (or
+// serde_core) on its own first, as every prerequisite used to be, fails because
+// the locked version of its parent still pins the old one. Needs network access.
+func Test_LockstepFamilyMovesTogether(t *testing.T) {
+	tests := []struct {
+		name         string
+		dependencies string
+		packages     map[string]*Package
+		// family is the exact version the three crates must land on, or "" when a
+		// floor lets them advance past the request.
+		family string
+	}{
+		{
+			// The form a prerequisite is landed in (prerequisite.spec).
+			name:         "family pinned precisely",
+			dependencies: serdeDirectDeps,
+			packages:     map[string]*Package{"serde@1.0.221": {Name: "serde@1.0.221", Version: "1.0.225", Index: 0}},
+			family:       "1.0.225",
+		},
+		{
+			name:         "family requested as a floor",
+			dependencies: serdeDirectDeps,
+			packages:     map[string]*Package{"serde": {Name: "serde", Version: "1.0.225", Index: 0}},
+		},
+		{
+			name:         "member in the middle of the family requested",
+			dependencies: serdeDirectDeps,
+			packages:     map[string]*Package{"serde_core": {Name: "serde_core", Version: "1.0.225", Index: 0}},
+		},
+		{
+			// serde_spanned 1.0.2 requires serde_core ^1.0.225: the family is reached
+			// as a prerequisite, through a crate that only depends on its middle.
+			name:         "family raised as a prerequisite",
+			dependencies: serdeDirectDeps,
+			packages:     map[string]*Package{"serde_spanned": {Name: "serde_spanned", Version: "1.0.2", Index: 0}},
+			family:       "1.0.225",
+		},
+		{
+			// No workspace crate depends on serde, so the plan has no boundary to pin
+			// and only the floor advance lands it. That advance is a plain `cargo
+			// update`, which leaves serde in place: serde_spanned keeps serde_core at
+			// its old version, and only the old serde accepts that. The precise pin
+			// to the floor (pinToFloor) moves the family.
+			name:         "family top that is only a transitive dependency",
+			dependencies: serdeTransitiveDeps,
+			packages:     map[string]*Package{"serde": {Name: "serde", Version: "1.0.225", Index: 0}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cargoRoot := scaffoldSerdeFamily(t, tt.dependencies)
+			manifestPath := filepath.Join(cargoRoot, "Cargo.toml")
+			origManifest, err := os.ReadFile(manifestPath)
+			require.NoError(t, err)
+			base, err := GetCurrentPackages(context.Background(), cargoRoot)
+			require.NoError(t, err)
+
+			require.NoError(t, DoUpdate(context.Background(), tt.packages, base, &UpdateConfig{CargoRoot: cargoRoot}))
+
+			updated, err := GetCurrentPackages(context.Background(), cargoRoot)
+			require.NoError(t, err)
+			serde := lockedVersion(updated, "serde")
+			if tt.family != "" {
+				require.Equal(t, tt.family, serde)
+			}
+			require.True(t, satisfiesFloor([]string{serde}, "1.0.225"), "serde must reach 1.0.225, got %s", serde)
+			require.Equal(t, serde, lockedVersion(updated, "serde_core"), "serde_core moves with serde")
+			require.Equal(t, serde, lockedVersion(updated, "serde_derive"), "serde_derive moves with serde")
+
+			if _, ok := tt.packages["serde_spanned"]; ok {
+				spanned := lockedVersion(updated, "serde_spanned")
+				require.True(t, satisfiesFloor([]string{spanned}, "1.0.2"), "serde_spanned must reach 1.0.2, got %s", spanned)
+			}
+
+			manifest, err := os.ReadFile(manifestPath)
+			require.NoError(t, err)
+			require.Equal(t, string(origManifest), string(manifest), "an in-line bump edits no manifest")
+		})
+	}
+}
+
+// Test_LockstepFamilyMemberPinnedInManifest checks that a manifest pin on a
+// member of a lockstep family does not stop the family from moving: requesting
+// only serde also rewrites the exact serde_derive pin, which serde's own `cargo
+// update` could not get past. Needs network access.
+func Test_LockstepFamilyMemberPinnedInManifest(t *testing.T) {
+	cargoRoot := scaffoldSerdeFamily(t, serdeDirectDeps+`serde_derive = "=1.0.221"
+`)
+	base, err := GetCurrentPackages(context.Background(), cargoRoot)
+	require.NoError(t, err)
+
+	packages := map[string]*Package{"serde": {Name: "serde", Version: "1.0.225", Index: 0}}
+	require.NoError(t, DoUpdate(context.Background(), packages, base, &UpdateConfig{CargoRoot: cargoRoot}))
+
+	updated, err := GetCurrentPackages(context.Background(), cargoRoot)
+	require.NoError(t, err)
+	for _, crate := range []string{"serde", "serde_core", "serde_derive"} {
+		require.Equal(t, "1.0.225", lockedVersion(updated, crate), crate)
+	}
+
+	manifest, err := os.ReadFile(filepath.Join(cargoRoot, "Cargo.toml"))
+	require.NoError(t, err)
+	require.Contains(t, string(manifest), `serde_derive = "=1.0.225"`, "the exact pin stays exact, on the version now locked")
+	require.Contains(t, string(manifest), `serde = { version = "1", features = ["derive"] }`)
+}
+
+// Test_FloorSurvivesMSRVAwareAdvance checks that a floor request is not undone by
+// its own floor advance. The crate declares an old rust-version and opts into the
+// MSRV-aware resolver, so a plain `cargo update` prefers serde 1.0.228 (the last
+// release whose rust-version it meets) and moves serde back down from the 1.0.230
+// the plan had just pinned. Landing the serde family at all is omnibump#273.
+// Needs network access.
+func Test_FloorSurvivesMSRVAwareAdvance(t *testing.T) {
+	cargoRoot := t.TempDir()
+	writeFile(t, filepath.Join(cargoRoot, "Cargo.toml"), `[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.60"
+resolver = "3"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+`)
+	writeFile(t, filepath.Join(cargoRoot, "src", "lib.rs"), "")
+	generateLockfile(t, cargoRoot)
+
+	base, err := GetCurrentPackages(context.Background(), cargoRoot)
+	require.NoError(t, err)
+	require.Equal(t, "1.0.228", lockedVersion(base, "serde"), "fixture: the resolver must hold serde at the last release for Rust 1.60")
+
+	packages := map[string]*Package{"serde": {Name: "serde", Version: "1.0.230", Index: 0}}
+	require.NoError(t, DoUpdate(context.Background(), packages, base, &UpdateConfig{CargoRoot: cargoRoot}))
+
+	updated, err := GetCurrentPackages(context.Background(), cargoRoot)
+	require.NoError(t, err)
+	serde := lockedVersion(updated, "serde")
+	require.True(t, satisfiesFloor([]string{serde}, "1.0.230"), "serde must stay at the requested floor, got %s", serde)
+	require.Equal(t, serde, lockedVersion(updated, "serde_core"), "serde_core moves with serde")
+	require.Equal(t, serde, lockedVersion(updated, "serde_derive"), "serde_derive moves with serde")
 }
 
 // scaffoldExactPinnedRegex writes a crate shaped like cg-pcre2: regex-automata and
