@@ -305,3 +305,49 @@ func TestDynamicSelectors(t *testing.T) {
 		}
 	})
 }
+
+// TestNonVersionValues covers explicit properties that are not versions, such
+// as build flags, encodings and profile names. They are equal or different,
+// never ordered: "false" must not count as older than "true".
+func TestNonVersionValues(t *testing.T) {
+	t.Run("IsDowngrade", func(t *testing.T) {
+		tests := []struct {
+			name               string
+			current, requested string
+		}{
+			{"skipTests true to false", "true", "false"},
+			{"skipTests false to true", "false", "true"},
+			{"sourceEncoding UTF-8 to ISO-8859-1", "UTF-8", "ISO-8859-1"},
+			{"sourceEncoding ISO-8859-1 to UTF-8", "ISO-8859-1", "UTF-8"},
+			{"profile name to another", "release", "dev"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if IsDowngrade(tt.current, tt.requested) {
+					t.Errorf("IsDowngrade(%q, %q) = true, want false", tt.current, tt.requested)
+				}
+			})
+		}
+	})
+
+	t.Run("AtLeast", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			actual, want string
+			ok           bool
+		}{
+			{"skipTests false against true", "false", "true", false},
+			{"skipTests true against true", "true", "true", true},
+			{"sourceEncoding ISO-8859-1 against UTF-8", "ISO-8859-1", "UTF-8", false},
+			{"sourceEncoding UTF-8 against ISO-8859-1", "UTF-8", "ISO-8859-1", false},
+			{"sourceEncoding UTF-8 against UTF-8", "UTF-8", "UTF-8", true},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if got := AtLeast(tt.actual, tt.want); got != tt.ok {
+					t.Errorf("AtLeast(%q, %q): got = %v, want = %v", tt.actual, tt.want, got, tt.ok)
+				}
+			})
+		}
+	})
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/chainguard-dev/gopom"
 	"github.com/chainguard-dev/omnibump/pkg/analyzer"
 	"github.com/chainguard-dev/omnibump/pkg/languages"
+	"github.com/chainguard-dev/omnibump/pkg/languages/java/internal/mavenversion"
 	"github.com/chainguard-dev/omnibump/pkg/pathutil"
 )
 
@@ -328,7 +329,7 @@ func (m *Maven) Validate(ctx context.Context, cfg *languages.UpdateConfig) error
 		// Check in dependencies
 		if project.Dependencies != nil {
 			for _, pomDep := range *project.Dependencies {
-				if matches(pomDep) && resolveVersion(pomDep.Version, properties) == dep.Version {
+				if matches(pomDep) && mavenversion.AtLeast(resolveVersion(pomDep.Version, properties), dep.Version) {
 					found = true
 					break
 				}
@@ -338,7 +339,7 @@ func (m *Maven) Validate(ctx context.Context, cfg *languages.UpdateConfig) error
 		// Check in dependency management
 		if !found && project.DependencyManagement != nil && project.DependencyManagement.Dependencies != nil {
 			for _, pomDep := range *project.DependencyManagement.Dependencies {
-				if matches(pomDep) && resolveVersion(pomDep.Version, properties) == dep.Version {
+				if matches(pomDep) && mavenversion.AtLeast(resolveVersion(pomDep.Version, properties), dep.Version) {
 					found = true
 					break
 				}
