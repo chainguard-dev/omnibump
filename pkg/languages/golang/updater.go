@@ -144,6 +144,20 @@ func DoUpdate(ctx context.Context, pkgVersions map[string]*Package, cfg *UpdateC
 		return nil, err
 	}
 
+	// Modules absent from go.mod can still be selected by the module graph.
+	// Drop updates that would lower such a graph version before go get runs,
+	// so DoUpdate callers get the same guard as updateSingleModule.
+	for _, k := range orderPkgVersionsMap(pkgVersions) {
+		pkg := pkgVersions[k]
+		if pkg == nil || pkg.Force || pkg.Replace {
+			continue
+		}
+		if graphVersion, ok := graphNewerVersion(ctx, modFile, cfg.Modroot, k, pkg.Version); ok {
+			log.Warnf("Package %s is at %s in the module graph which is newer than requested %s, skipping", k, graphVersion, pkg.Version)
+			delete(pkgVersions, k)
+		}
+	}
+
 	depsBumpOrdered := orderPkgVersionsMap(pkgVersions)
 
 	// Replace the packages first
@@ -405,6 +419,13 @@ func verifyAndFinalize(ctx context.Context, modpath string, pkgVersions map[stri
 		return nil, fmt.Errorf("unable to parse the go mod file with error: %w", err)
 	}
 
+	// A go get for one module can lower other modules in the graph (Go logs
+	// "go: downgraded ..."). Check every module declared in the pre-update
+	// go.mod so these collateral downgrades fail the run instead of passing.
+	if err := checkCollateralDowngrades(originalContent, newModFile, pkgVersions); err != nil {
+		return nil, err
+	}
+
 	for _, pkg := range pkgVersions {
 		verStr := getVersion(newModFile, pkg.Name)
 		if verStr != "" && semver.Compare(verStr, pkg.Version) < 0 {
@@ -467,6 +488,48 @@ func orderPkgVersionsMap(pkgVersions map[string]*Package) []string {
 		return pkgVersions[depsBumpOrdered[i]].Index < pkgVersions[depsBumpOrdered[j]].Index
 	})
 	return depsBumpOrdered
+}
+
+// effectiveVersions returns the version selected for each module declared in
+// modFile. Replace directives take precedence over require directives, as in Go.
+func effectiveVersions(modFile *modfile.File) map[string]string {
+	versions := make(map[string]string, len(modFile.Require)+len(modFile.Replace))
+	for _, req := range modFile.Require {
+		if req != nil {
+			versions[req.Mod.Path] = req.Mod.Version
+		}
+	}
+	for _, repl := range modFile.Replace {
+		if repl != nil {
+			versions[repl.New.Path] = repl.New.Version
+		}
+	}
+	return versions
+}
+
+// checkCollateralDowngrades fails when any module declared in the pre-update
+// go.mod ends at a lower version after the update. Modules the caller asked
+// to pin explicitly are exempt: Force pins, and non-semver pins (commits or
+// branches, which go get resolves to a version and CheckPackageValues skips).
+// Modules removed by go mod tidy are not downgrades.
+func checkCollateralDowngrades(originalContent []byte, newModFile *modfile.File, pkgVersions map[string]*Package) error {
+	origFile, err := modfile.Parse("go.mod", originalContent, nil)
+	if err != nil {
+		return fmt.Errorf("unable to parse original go.mod: %w", err)
+	}
+	for path, before := range effectiveVersions(origFile) {
+		if pkg, ok := pkgVersions[path]; ok && pkg != nil && (pkg.Force || !semver.IsValid(pkg.Version)) {
+			continue
+		}
+		after := getVersion(newModFile, path)
+		if after == "" {
+			continue
+		}
+		if semver.IsValid(before) && semver.IsValid(after) && semver.Compare(after, before) < 0 {
+			return fmt.Errorf("%w: module %s was downgraded from %s to %s as a side effect of the update", ErrPackageDowngrade, path, before, after)
+		}
+	}
+	return nil
 }
 
 func getVersion(modFile *modfile.File, packageName string) string {

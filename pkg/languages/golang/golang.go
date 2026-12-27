@@ -429,6 +429,17 @@ func resolveAndFilterPackages(ctx context.Context, packages map[string]*Package,
 		currentVersion := getVersion(modFile, name)
 
 		if currentVersion == "" {
+			// The module is absent from go.mod, but another dependency may still
+			// select it in the module graph. "go get mod@requested" at a lower
+			// version would lower it and every module that requires the newer
+			// version, so compare with the build list first. A module that is not
+			// in the build list cannot be compiled in; keep the existing add.
+			if !pkg.Force {
+				if graphVersion, ok := graphNewerVersion(ctx, modFile, modroot, name, resolvedVersion); ok {
+					log.Warnf("Package %s is at %s in the module graph which is newer than requested %s, skipping", name, graphVersion, resolvedVersion)
+					continue
+				}
+			}
 			// Package doesn't exist in go.mod, add it
 			pkg.Version = resolvedVersion
 			filtered[name] = pkg
@@ -810,6 +821,49 @@ var resolveListCommand = func(ctx context.Context, modroot, query string) comman
 	// GOWORK=off is required when a go.work file exists in the tree.
 	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
 	return cmd
+}
+
+// resolveGraphVersionCommand builds the commander for "go list -m -f {{.Version}} <mod>".
+// It reads the version the module graph selects for a module. Overridable in tests.
+var resolveGraphVersionCommand = func(ctx context.Context, modroot, modulePath string) commander {
+	//nolint:gosec // G204: modulePath is validated by the caller before this is invoked
+	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-f", "{{.Version}}", modulePath)
+	cmd.Dir = modroot
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod")
+	return cmd
+}
+
+// buildListVersion returns the version that the module build list selects for
+// modulePath. It returns false when the module is not in the build list or the
+// lookup fails (for example outside a Go module).
+func buildListVersion(ctx context.Context, modroot, modulePath string) (string, bool) {
+	if err := module.CheckPath(modulePath); err != nil {
+		return "", false
+	}
+	output, err := resolveGraphVersionCommand(ctx, modroot, modulePath).CombinedOutput()
+	if err != nil {
+		return "", false
+	}
+	version := strings.TrimSpace(string(output))
+	if !semver.IsValid(version) {
+		return "", false
+	}
+	return version, true
+}
+
+// graphNewerVersion reports whether name is absent from go.mod but selected by
+// the module graph at the requested version or higher, and returns that version.
+// Requesting a lower version would downgrade the graph. Modules already in
+// go.mod are handled by CheckPackageValues and the replace checks.
+func graphNewerVersion(ctx context.Context, modFile *modfile.File, modroot, name, requested string) (string, bool) {
+	if !semver.IsValid(requested) || getVersion(modFile, name) != "" {
+		return "", false
+	}
+	graphVersion, ok := buildListVersion(ctx, modroot, name)
+	if !ok || semver.Compare(graphVersion, requested) < 0 {
+		return "", false
+	}
+	return graphVersion, true
 }
 
 // resolveVersionQuery resolves a version query to an actual version using go list.
