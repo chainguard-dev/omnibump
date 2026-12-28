@@ -617,6 +617,25 @@ func TestParseBuild_FormatPreservedOutsideEdit(t *testing.T) {
 	}
 }
 
+func TestSplitVersionSuffix(t *testing.T) {
+	tests := []struct {
+		name, token, version, suffix string
+	}{
+		{"plain version", "2.0.61.Final", "2.0.61.Final", ""},
+		{"classifier", "2.0.61.Final:linux-x86_64", "2.0.61.Final", ":linux-x86_64"},
+		{"extension", "1.0@jar", "1.0", "@jar"},
+		{"classifier and extension", "2.0.61.Final:osx-aarch_64@jar", "2.0.61.Final", ":osx-aarch_64@jar"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			version, suffix := SplitVersionSuffix(tt.token)
+			if version != tt.version || suffix != tt.suffix {
+				t.Errorf("SplitVersionSuffix(%q): got = (%q, %q), want = (%q, %q)", tt.token, version, suffix, tt.version, tt.suffix)
+			}
+		})
+	}
+}
+
 func TestSetDependencyVersion_RejectsInjection(t *testing.T) {
 	f := mustParseBuild(t, "build.gradle", `implementation "a.b:c:1.0"`)
 	d := findDecl(t, f, "a.b", "c", StringNotation)
