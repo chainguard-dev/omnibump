@@ -102,7 +102,23 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
 
 ### Downgrade Prevention
 
-- Prevents downgrades in both direct dependencies and property-based versions
+- A requested version older than the one the POM already sets is skipped with
+  a warning, never an error. This covers literal `<version>` elements and
+  `${property}` versions, including properties defined in a parent POM. Only
+  values that start with a digit are compared as versions
+- Versions are ordered the way Maven orders them, so `2.0.61.Final` equals
+  `2.0.61`, `6.1.0-RC1` comes before `6.1.0`, and `33.4.8-jre` before
+  `33.7.2-jre`
+- A dependency the POM does not declare has no version to compare against: it
+  is added to `<dependencyManagement>` at the requested version, which can
+  still lower a version that would otherwise arrive transitively
+- Validation accepts a version equal to or newer than the requested one
+
+```bash
+# pom.xml: <version.activemq>6.3.3</version.activemq>
+omnibump --packages "org.apache.activemq@activemq-broker@6.2.7"
+# WARN Skipping org.apache.activemq:activemq-broker: requested version 6.2.7 is older than 6.3.3 set by property version.activemq
+```
 
 ### Scope Preservation
 

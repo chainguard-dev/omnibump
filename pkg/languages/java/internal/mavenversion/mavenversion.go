@@ -14,8 +14,8 @@ import (
 
 // IsDowngrade reports whether replacing current with requested would lower
 // the version. It is false whenever either side is not a single concrete
-// version: an empty string, an unresolved ${property} reference, or a
-// version range.
+// version: an empty string, an unresolved ${property} reference, a version
+// range, or a value that does not start with a digit such as true or UTF-8.
 func IsDowngrade(current, requested string) bool {
 	if !isConcrete(current) || !isConcrete(requested) {
 		return false
@@ -56,10 +56,11 @@ func compareVersions(a, b string) int {
 	return parse(a).compare(parse(b))
 }
 
-// isConcrete reports whether v names one version, rather than nothing, a
-// property reference, a range or a dynamic selector.
+// isConcrete reports whether v names one version. A version starts with a
+// digit, so nothing, a property reference, a range, a dynamic selector and
+// plain values such as true, UTF-8 or a profile name are not versions.
 func isConcrete(v string) bool {
-	return v != "" && !strings.ContainsAny(v, "$[](),+") && !isDynamicSelector(v)
+	return v != "" && v[0] >= '0' && v[0] <= '9' && !strings.ContainsAny(v, "$[](),+") && !isDynamicSelector(v)
 }
 
 // isDynamicSelector reports whether v is a Maven or Gradle alias that resolves
