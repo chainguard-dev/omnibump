@@ -152,6 +152,9 @@ func (ra *RustAnalyzer) AnalyzeRemote(ctx context.Context, files map[string][]by
 func (ra *RustAnalyzer) RecommendStrategy(ctx context.Context, analysis *analyzer.AnalysisResult, deps []analyzer.Dependency) (*analyzer.Strategy, error) {
 	log := clog.FromContext(ctx)
 
+	// Share one index client, so a crate requested on several lines is fetched once.
+	ctx = withIndexClient(ctx)
+
 	strategy := &analyzer.Strategy{
 		DirectUpdates:        []analyzer.Dependency{},
 		PropertyUpdates:      make(map[string]string), // Rust doesn't use properties

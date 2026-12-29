@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/chainguard-dev/omnibump/pkg/analyzer"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,4 +139,30 @@ func TestLatestCrateVersion_unexpectedStatus(t *testing.T) {
 func TestLatestCrateVersion_emptyName(t *testing.T) {
 	_, err := LatestCrateVersion(context.Background(), "")
 	require.ErrorIs(t, err, ErrInvalidCrateName)
+}
+
+// TestRecommendStrategy_fetchesIndexOnce checks that one analyze run downloads a
+// crate's index file once, even when the crate is requested on several lines.
+func TestRecommendStrategy_fetchesIndexOnce(t *testing.T) {
+	requests := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests[r.URL.Path]++
+		_, _ = w.Write([]byte(randIndex))
+	}))
+	t.Cleanup(srv.Close)
+	orig := cratesIndexBaseURL
+	cratesIndexBaseURL = srv.URL
+	t.Cleanup(func() { cratesIndexBaseURL = orig })
+
+	analysis := analysisWith(t,
+		analyzer.DependencyInfo{Name: "rand", Version: "0.8.5", UpdateStrategy: "direct"},
+		analyzer.DependencyInfo{Name: "rand", Version: "0.9.0", UpdateStrategy: "direct"},
+	)
+	strategy, err := (&RustAnalyzer{}).RecommendStrategy(context.Background(), analysis, []analyzer.Dependency{
+		{Name: "rand", Version: "0.8.5"},
+		{Name: "rand", Version: "0.9.0"},
+	})
+	require.NoError(t, err)
+	require.Len(t, strategy.DirectUpdates, 2)
+	require.Equal(t, map[string]int{"/ra/nd/rand": 1}, requests)
 }

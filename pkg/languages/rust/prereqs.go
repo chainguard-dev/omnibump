@@ -20,9 +20,10 @@ import (
 // requirements, as recorded in the crates.io sparse index.
 type indexFetch func(ctx context.Context, name string) ([]revdep.IndexVersion, error)
 
-// indexClientKey carries one crates.io index client through a DoUpdate run, so
-// its per-crate cache is shared by every prerequisite check and reverse-dependency
-// plan in the run instead of refetching the same index entries.
+// indexClientKey carries one crates.io index client through a DoUpdate or
+// RecommendStrategy run, so its per-crate cache is shared by every version lookup,
+// prerequisite check and reverse-dependency plan in the run instead of refetching
+// the same index entries.
 type indexClientKey struct{}
 
 // withIndexClient returns a context carrying a fresh index client for one run.
@@ -31,7 +32,7 @@ func withIndexClient(ctx context.Context) context.Context {
 }
 
 // indexClientFrom returns the run's index client, or a new one when the context
-// carries none (a direct call outside DoUpdate).
+// carries none (a direct call outside such a run).
 func indexClientFrom(ctx context.Context) *revdep.Client {
 	if c, ok := ctx.Value(indexClientKey{}).(*revdep.Client); ok {
 		return c
