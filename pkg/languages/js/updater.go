@@ -47,7 +47,7 @@ func ApplyOverrides(pkgPath string, managers []Manager, overrides []Override) er
 		return fmt.Errorf("stat %s: %w", pkgPath, err)
 	}
 
-	if err := os.WriteFile(pkgPath, updated, info.Mode().Perm()); err != nil {
+	if err := os.WriteFile(pkgPath, updated, info.Mode().Perm()); err != nil { // #nosec G703 - writes back the package.json read above
 		return fmt.Errorf("write %s: %w", pkgPath, err)
 	}
 

@@ -24,6 +24,11 @@ import (
 const (
 	// MaxConfigFileSize limits configuration file size to prevent resource exhaustion.
 	MaxConfigFileSize = 10 * 1024 * 1024 // 10 MB
+
+	// Standard configuration file names.
+	depsFileName       = "deps.yaml"
+	propertiesFileName = "properties.yaml"
+	replacesFileName   = "replaces.yaml"
 )
 
 var (
@@ -117,11 +122,11 @@ type Replace struct {
 
 // StandardFileNames maps old configuration file names to the new standard names.
 var StandardFileNames = map[string]string{
-	"cargobump-deps.yaml":     "deps.yaml",
-	"gobump-deps.yaml":        "deps.yaml",
-	"pombump-deps.yaml":       "deps.yaml",
-	"pombump-properties.yaml": "properties.yaml",
-	"gobump-replaces.yaml":    "replaces.yaml",
+	"cargobump-deps.yaml":     depsFileName,
+	"gobump-deps.yaml":        depsFileName,
+	"pombump-deps.yaml":       depsFileName,
+	"pombump-properties.yaml": propertiesFileName,
+	"gobump-replaces.yaml":    replacesFileName,
 }
 
 // LoadConfig loads configuration from a file, supporting both old and new naming conventions.
@@ -226,7 +231,7 @@ func DiscoverConfigFiles(ctx context.Context, dir string) ([]string, error) {
 	var found []string
 
 	// Check for new standard names first
-	standardNames := []string{"deps.yaml", "properties.yaml", "replaces.yaml"}
+	standardNames := []string{depsFileName, propertiesFileName, replacesFileName}
 	for _, name := range standardNames {
 		path := filepath.Join(dir, name)
 		if _, err := os.Stat(path); err == nil {
@@ -265,13 +270,13 @@ func normalizePath(path string) (string, bool) {
 // isPropertiesFile checks if the file is a properties configuration.
 func isPropertiesFile(path string) bool {
 	base := filepath.Base(path)
-	return base == "properties.yaml" || base == "pombump-properties.yaml"
+	return base == propertiesFileName || base == "pombump-properties.yaml"
 }
 
 // isReplaceFile checks if the file is a replaces configuration (Go).
 func isReplaceFile(path string) bool {
 	base := filepath.Base(path)
-	return base == "replaces.yaml" || base == "gobump-replaces.yaml"
+	return base == replacesFileName || base == "gobump-replaces.yaml"
 }
 
 // loadDepsFile loads a dependencies configuration file.

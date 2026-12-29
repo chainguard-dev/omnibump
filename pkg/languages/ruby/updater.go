@@ -45,7 +45,7 @@ func DoUpdate(ctx context.Context, packages map[string]*Package, gemfileLockPath
 		}
 	}
 
-	if err := os.WriteFile(gemfileLockPath, []byte(text), 0o600); err != nil {
+	if err := os.WriteFile(gemfileLockPath, []byte(text), 0o600); err != nil { // #nosec G703 - writes back the Gemfile.lock read above
 		return fmt.Errorf("failed to write Gemfile.lock: %w", err)
 	}
 

@@ -60,6 +60,10 @@ const (
 	DefaultManifestFile = "pom.xml"
 
 	mavenToolName = "maven"
+	languageName  = "java"
+
+	// buildToolKey is the analysis metadata key that names the build tool.
+	buildToolKey = "buildTool"
 )
 
 // Maven implements the BuildTool interface for Maven projects.

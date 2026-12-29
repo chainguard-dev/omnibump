@@ -32,6 +32,9 @@ const (
 	languageAuto  = "auto"
 	languageJava  = "java"
 	languageMaven = "maven" // Deprecated, use java
+
+	// analysisKey is the JSON output key that holds the analysis result.
+	analysisKey = "analysis"
 )
 
 var (
@@ -301,7 +304,7 @@ func printDirectIndirectBreakdown(analysis *analyzer.AnalysisResult) {
 
 func outputJSON(analysis *analyzer.AnalysisResult, strategy *analyzer.Strategy) error {
 	output := map[string]any{
-		"analysis": analysis,
+		analysisKey: analysis,
 	}
 	if strategy != nil {
 		output["strategy"] = strategy
@@ -317,7 +320,7 @@ func outputJSON(analysis *analyzer.AnalysisResult, strategy *analyzer.Strategy) 
 
 func outputYAML(analysis *analyzer.AnalysisResult, strategy *analyzer.Strategy) error {
 	output := map[string]any{
-		"analysis": analysis,
+		analysisKey: analysis,
 	}
 	if strategy != nil {
 		output["strategy"] = strategy
