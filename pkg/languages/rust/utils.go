@@ -8,13 +8,11 @@ SPDX-License-Identifier: Apache-2.0
 package rust
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -794,80 +792,26 @@ var cratesIndexBaseURL = "https://index.crates.io"
 // indexHTTPClient is the client used for crates.io sparse-index queries.
 var indexHTTPClient = &http.Client{Timeout: 15 * time.Second}
 
-// crateIndexEntry is one newline-delimited JSON record in a crates.io
-// sparse-index file. Only the fields we need are decoded.
-type crateIndexEntry struct {
-	Version string `json:"vers"`
-	Yanked  bool   `json:"yanked"`
-}
-
-// indexPath returns the crates.io sparse-index path for a crate name, following
-// cargo's directory sharding: 1- and 2-char names live under "1/" and "2/",
-// 3-char names under "3/<first-char>/", and longer names under
-// "<first-two>/<next-two>/". The name is lowercased to match the index's
-// canonical (case-insensitive) form.
-func indexPath(name string) string {
-	name = strings.ToLower(name)
-	switch len(name) {
-	case 0:
-		return ""
-	case 1:
-		return "1/" + name
-	case 2:
-		return "2/" + name
-	case 3:
-		return "3/" + name[:1] + "/" + name
-	default:
-		return name[:2] + "/" + name[2:4] + "/" + name
-	}
-}
-
-// fetchCrateVersions queries the crates.io sparse index for `name` and returns
-// its published, non-yanked versions in index order. The index serves one JSON
-// release record per line, so it is streamed line by line.
+// fetchCrateVersions returns the published, non-yanked versions of `name` in
+// index order, read through the run's shared index client (see indexClientFrom).
 func fetchCrateVersions(ctx context.Context, name string) ([]string, error) {
-	path := indexPath(name)
-	if path == "" {
+	if name == "" {
 		return nil, fmt.Errorf("%w: empty crate name", ErrInvalidCrateName)
 	}
-	urlStr := cratesIndexBaseURL + "/" + path
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := indexHTTPClient.Do(req) // #nosec G704 - scheme and host are the constant crates.io index base; only the sharded crate-name path is dynamic
-	if err != nil {
-		return nil, fmt.Errorf("querying crates.io index for %s: %w", name, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode == http.StatusNotFound {
+	published, err := indexClientFrom(ctx).Fetch(ctx, name)
+	switch {
+	case errors.Is(err, revdep.ErrNotFound):
 		return nil, fmt.Errorf("%w: %s", ErrCrateNotFound, name)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: status %d for %s", ErrUnexpectedIndexStatus, resp.StatusCode, name)
+	case errors.Is(err, revdep.ErrUnexpectedStatus):
+		return nil, fmt.Errorf("%w: %w", ErrUnexpectedIndexStatus, err)
+	case err != nil:
+		return nil, fmt.Errorf("querying crates.io index for %s: %w", name, err)
 	}
 
 	var versions []string
-	reader := bufio.NewReader(resp.Body)
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-			var entry crateIndexEntry
-			if jerr := json.Unmarshal(trimmed, &entry); jerr != nil {
-				return nil, fmt.Errorf("parsing crates.io index entry for %s: %w", name, jerr)
-			}
-			if !entry.Yanked {
-				versions = append(versions, entry.Version)
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return nil, fmt.Errorf("reading crates.io index for %s: %w", name, readErr)
+	for _, v := range published {
+		if !v.Yanked {
+			versions = append(versions, v.Vers)
 		}
 	}
 	return versions, nil
