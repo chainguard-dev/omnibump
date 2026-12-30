@@ -11,30 +11,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/chainguard-dev/omnibump/pkg/analyzer"
 	"github.com/stretchr/testify/require"
 )
-
-// Test_indexPath covers cargo's sparse-index directory sharding for the
-// different crate-name lengths, plus case normalization.
-func Test_indexPath(t *testing.T) {
-	tests := []struct {
-		name string
-		want string
-	}{
-		{name: "a", want: "1/a"},
-		{name: "go", want: "2/go"},
-		{name: "rng", want: "3/r/rng"},
-		{name: "rand", want: "ra/nd/rand"},
-		{name: "serde_json", want: "se/rd/serde_json"},
-		{name: "Rand", want: "ra/nd/rand"}, // lowercased
-		{name: "", want: ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, indexPath(tt.name))
-		})
-	}
-}
 
 // Test_latestCompatible covers the pure version-selection logic: bare picks the
 // overall highest stable version, a constraint restricts to its caret line and
@@ -120,4 +99,70 @@ func TestLatestCrateVersion(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// TestLatestCrateVersion_sharedClient checks that lookups go through the run's
+// index client: repeat lookups are served from its cache, and requests carry
+// omnibump's User-Agent.
+func TestLatestCrateVersion_sharedClient(t *testing.T) {
+	var userAgents []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userAgents = append(userAgents, r.UserAgent())
+		_, _ = w.Write([]byte(randIndex))
+	}))
+	t.Cleanup(srv.Close)
+	orig := cratesIndexBaseURL
+	cratesIndexBaseURL = srv.URL
+	t.Cleanup(func() { cratesIndexBaseURL = orig })
+
+	ctx := withIndexClient(context.Background())
+	for _, arg := range []string{"rand", "rand@0.9.0"} {
+		_, err := LatestCrateVersion(ctx, arg)
+		require.NoError(t, err)
+	}
+	require.Equal(t, []string{"omnibump"}, userAgents)
+}
+
+func TestLatestCrateVersion_unexpectedStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	orig := cratesIndexBaseURL
+	cratesIndexBaseURL = srv.URL
+	t.Cleanup(func() { cratesIndexBaseURL = orig })
+
+	_, err := LatestCrateVersion(context.Background(), "rand")
+	require.ErrorIs(t, err, ErrUnexpectedIndexStatus)
+}
+
+func TestLatestCrateVersion_emptyName(t *testing.T) {
+	_, err := LatestCrateVersion(context.Background(), "")
+	require.ErrorIs(t, err, ErrInvalidCrateName)
+}
+
+// TestRecommendStrategy_fetchesIndexOnce checks that one analyze run downloads a
+// crate's index file once, even when the crate is requested on several lines.
+func TestRecommendStrategy_fetchesIndexOnce(t *testing.T) {
+	requests := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests[r.URL.Path]++
+		_, _ = w.Write([]byte(randIndex))
+	}))
+	t.Cleanup(srv.Close)
+	orig := cratesIndexBaseURL
+	cratesIndexBaseURL = srv.URL
+	t.Cleanup(func() { cratesIndexBaseURL = orig })
+
+	analysis := analysisWith(t,
+		analyzer.DependencyInfo{Name: "rand", Version: "0.8.5", UpdateStrategy: "direct"},
+		analyzer.DependencyInfo{Name: "rand", Version: "0.9.0", UpdateStrategy: "direct"},
+	)
+	strategy, err := (&RustAnalyzer{}).RecommendStrategy(context.Background(), analysis, []analyzer.Dependency{
+		{Name: "rand", Version: "0.8.5"},
+		{Name: "rand", Version: "0.9.0"},
+	})
+	require.NoError(t, err)
+	require.Len(t, strategy.DirectUpdates, 2)
+	require.Equal(t, map[string]int{"/ra/nd/rand": 1}, requests)
 }

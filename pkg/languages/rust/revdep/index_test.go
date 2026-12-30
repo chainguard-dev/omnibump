@@ -20,6 +20,30 @@ func preload(versions ...IndexVersion) *Client {
 	return c
 }
 
+// Test_indexPath covers cargo's sparse-index directory sharding for the
+// different crate-name lengths, plus case normalization.
+func Test_indexPath(t *testing.T) {
+	tests := []struct {
+		name string
+		want string
+	}{
+		{name: "a", want: "1/a"},
+		{name: "go", want: "2/go"},
+		{name: "rng", want: "3/r/rng"},
+		{name: "rand", want: "ra/nd/rand"},
+		{name: "serde_json", want: "se/rd/serde_json"},
+		{name: "Rand", want: "ra/nd/rand"}, // lowercased
+		{name: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := indexPath(tt.name); got != tt.want {
+				t.Errorf("indexPath(%q) = %q, want %q", tt.name, got, tt.want)
+			}
+		})
+	}
+}
+
 // Test_MinVersionRequiring_preReleaseFloor guards the yazi regression: rsa depends
 // on crypto-primes only in its pre-release (0.10.0-rc.*) versions; the stable
 // 0.9.10 does not. With the crate locked at an rc (a pre-release floor), those rc

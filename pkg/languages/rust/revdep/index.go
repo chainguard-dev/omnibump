@@ -26,11 +26,14 @@ const DefaultIndexURL = "https://index.crates.io/"
 // means it is a local/workspace (path) crate rather than a published one.
 var ErrNotFound = errors.New("not found in index")
 
+// ErrUnexpectedStatus indicates the index responded with an HTTP status other than
+// 200 or 404.
+var ErrUnexpectedStatus = errors.New("unexpected index status")
+
 var (
-	errUnexpectedStatus = errors.New("unexpected index status")
-	errNoAcceptable     = errors.New("no acceptable published version exists")
-	errNoDependency     = errors.New("no dependent version depends on the crate")
-	errNoPermitting     = errors.New("no dependent version permits the target")
+	errNoAcceptable = errors.New("no acceptable published version exists")
+	errNoDependency = errors.New("no dependent version depends on the crate")
+	errNoPermitting = errors.New("no dependent version permits the target")
 )
 
 // Fetcher answers the version queries the walk needs. *Client is the live
@@ -133,7 +136,7 @@ func (c *Client) Fetch(ctx context.Context, name string) ([]IndexVersion, error)
 		return nil, fmt.Errorf("crate %q: %w", name, ErrNotFound)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetching %s: %w %s", url, errUnexpectedStatus, resp.Status)
+		return nil, fmt.Errorf("fetching %s: %w %s", url, ErrUnexpectedStatus, resp.Status)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
